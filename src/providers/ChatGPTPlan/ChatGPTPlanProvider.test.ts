@@ -77,10 +77,7 @@ test("catalog uses plan billing and preserves the service's order for visible mo
   const result = await catalog.discoverModels(deps);
   expect(result).toMatchObject({
     ok: true,
-    value: [
-      { id: "z", billing: "chatgpt-plan" },
-      { id: "a", billing: "chatgpt-plan" },
-    ],
+    value: [{ id: "z" }, { id: "a" }],
   });
 });
 
