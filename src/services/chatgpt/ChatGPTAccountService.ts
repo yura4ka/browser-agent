@@ -270,7 +270,7 @@ export class ChatGPTAccountService {
 
         const next = change(account);
         if (next !== account) await this.store.saveAccount(next);
-        
+
         return Result.Ok(undefined);
       }),
     );

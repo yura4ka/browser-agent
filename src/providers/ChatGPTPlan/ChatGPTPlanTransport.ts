@@ -160,7 +160,7 @@ class ResponsesStream extends EventStreamAdapter {
         error: "Invalid ChatGPT response stream",
         details: { kind: "malformed", requestId: this.requestId },
       });
-      
+
     return createParser({
       onError: malformed,
       onEvent: (event) => {

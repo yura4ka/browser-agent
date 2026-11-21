@@ -491,7 +491,7 @@ export class ChatGPTOAuth {
             client_id: clientId,
           }),
         });
-        
+
         if (response.status === 200) return true;
         if (response.status < 500) return false;
       } catch {

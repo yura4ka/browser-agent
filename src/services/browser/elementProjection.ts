@@ -226,6 +226,6 @@ export async function readVisibleText(handle: ElementHandle) {
   if (!value.truncated && utf8Length(text) <= 2048) return text;
 
   const bytes = utf8.encode(text).subarray(0, 2048 - utf8Length(notice));
-  
+
   return new TextDecoder().decode(bytes).replace(/\uFFFD$/, "") + notice;
 }

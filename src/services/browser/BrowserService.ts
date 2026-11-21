@@ -77,7 +77,7 @@ export class BrowserService {
 
       if (!this.policy.canAccessTab(session, tab).ok || tab.page.isClosed())
         continue;
-      
+
       const title = await Result.fromPromise(tab.page.title());
       tabs.push({
         id: tab.id,
@@ -405,15 +405,19 @@ export class BrowserService {
 
         const current = this.observations.latest(page, session.sessionId);
 
-        if (!page.isClosed() && current?.id === input.snapshotId && current.issued.has(input.ref))
-          return Result.Ok(undefined); 
-      
-          return staleRef();
+        if (
+          !page.isClosed() &&
+          current?.id === input.snapshotId &&
+          current.issued.has(input.ref)
+        )
+          return Result.Ok(undefined);
+
+        return staleRef();
       };
 
       const current = recheck();
       if (!current.ok) return current;
-     
+
       const target = await Result.fromPromise(
         page.getByRef(input.ref).elementHandle({ timeout: 400 }),
       );
@@ -502,7 +506,7 @@ export class BrowserService {
     if (this.observations.latest(tab.value.page, session.sessionId)) {
       this.observations.invalidate(tab.value.page);
     }
-    
+
     return access;
   }
 

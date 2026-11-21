@@ -24,7 +24,7 @@ export class BrowserRuntime {
   private async launch(): Promise<Result<BrowserContext>> {
     try {
       const browser = await chromium.launch(this.launchOptions);
-      
+
       try {
         const context = await browser.newContext({
           ...devices["Desktop Chrome"],

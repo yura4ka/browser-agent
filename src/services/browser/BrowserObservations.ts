@@ -175,7 +175,7 @@ export class BrowserObservations {
           node.partial = true;
       }
 
-      for (let index = 0; index < Math.min(room, children.length); index++) 
+      for (let index = 0; index < Math.min(room, children.length); index++)
         queue.push({ raw: children[index], parent, index });
     }
 
@@ -344,7 +344,7 @@ export function renderObservation(
   for (const node of shown) {
     if (node.entry.ref) observation.issued.set(node.entry.ref, node);
   }
-  
+
   return Result.Ok(
     [
       JSON.stringify({

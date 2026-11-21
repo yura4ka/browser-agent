@@ -93,7 +93,7 @@ export class TurnToolRecovery {
         evidence: state,
         count: result.error.kind === "ACCESS_DENIED" ? 2 : count,
       });
-      
+
       if (
         tabId &&
         mutations.has(call.toolName) &&

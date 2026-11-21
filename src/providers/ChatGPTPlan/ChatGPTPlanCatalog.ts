@@ -44,7 +44,7 @@ export class ChatGPTPlanCatalog implements ProviderCatalog {
 
       if (!result.success)
         return Result.fromCanonical("Invalid ChatGPT model catalog");
-      
+
       return Result.Ok(
         result.data.models
           .filter((model) => model.visibility === "list")
@@ -56,7 +56,7 @@ export class ChatGPTPlanCatalog implements ProviderCatalog {
             pricing: {
               input: 0,
               output: 0,
-            }
+            },
           })),
       );
     } catch {
