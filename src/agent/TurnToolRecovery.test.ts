@@ -64,7 +64,18 @@ test("an uncertain mutation needs a fresh observation and a new model iteration 
           revision++;
           snapshotId = "refreshed";
         }
-        return Result.Ok([]);
+        return {
+          ...Result.Ok([]),
+          evidence: {
+            tabId: "tab",
+            snapshotId,
+            revision,
+            purpose: "snapshot",
+            generation: change ? "fresh" : "cached",
+            wholePage: true,
+            documentUrl: "https://example.test/",
+          },
+        };
       },
     );
 
@@ -72,11 +83,13 @@ test("an uncertain mutation needs a fresh observation and a new model iteration 
   expect(code(await click("tab"))).toBe("VERIFY_REQUIRED");
   expect(code(await click("other"))).toBe("ACTION_UNCERTAIN");
   await observe(false);
-  recovery.startIteration();
+  recovery.startIteration(new Map([["tab", snapshotId]]));
   expect(code(await click("tab"))).toBe("VERIFY_REQUIRED");
   await observe(true);
   expect(code(await click("tab"))).toBe("VERIFY_REQUIRED");
-  recovery.startIteration();
+  recovery.startIteration(new Map());
+  expect(code(await click("tab"))).toBe("VERIFY_REQUIRED");
+  recovery.startIteration(new Map([["tab", snapshotId]]));
   expect(code(await click("tab"))).toBe("ACTION_UNCERTAIN");
   expect(attempts).toBe(3);
 });

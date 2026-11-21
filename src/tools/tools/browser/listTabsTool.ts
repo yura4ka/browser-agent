@@ -9,6 +9,10 @@ export const listTabsTool = createTool({
   execute: async (context) => {
     const result = await context.browser.listTabs(context.session);
     if (Result.isErr(result)) return result;
+    context.reportBrowserEvidence?.({
+      purpose: "tabs",
+      tabIds: result.value.map(({ id }) => id),
+    });
 
     return Result.Ok({
       type: "text",

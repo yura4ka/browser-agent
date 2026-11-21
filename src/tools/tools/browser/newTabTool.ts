@@ -7,7 +7,11 @@ export const newTabTool = createTool({
   description: "Open a new tab.",
   argsSchema: z.object({ url: z.url() }),
   execute: async (context, args) => {
-    const result = await context.browser.createTab(context.session, args.url);
+    const result = await context.browser.createTab(
+      context.session,
+      args.url,
+      context.reportBrowserEvidence,
+    );
     if (Result.isErr(result)) return result;
     return Result.Ok({
       type: "text",

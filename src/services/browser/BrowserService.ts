@@ -9,6 +9,7 @@ import {
 import { BrowserPolicy } from "./BrowserPolicy";
 import { BrowserRuntime } from "./BrowserRuntime";
 import { inspectElement, readVisibleText } from "./elementProjection";
+import type { ObservationState, ReportBrowserEvidence } from "./evidence";
 import { TabAccessStore } from "./TabAccessStore";
 import { TabRegistry } from "./TabRegistry";
 import type {
@@ -38,6 +39,7 @@ export class BrowserService {
   async createTab(
     session: BrowserSessionContext,
     url: string,
+    report?: ReportBrowserEvidence,
   ): Promise<Result<string>> {
     const policy = this.policy.canOpenUrl(session, url);
     if (!policy.ok) return policy;
@@ -63,6 +65,14 @@ export class BrowserService {
           "Check the allowed URL or use listTabs to choose another tab.",
         );
       }
+
+      report?.({
+        purpose: "navigation",
+        tabId: tab.value.id,
+        revision: this.observations.revision(page),
+        destination: new URL(url).href,
+      });
+
       return Result.Ok(tab.value.id);
     });
   }
@@ -94,10 +104,18 @@ export class BrowserService {
     session: BrowserSessionContext,
     tabId: string,
     url: string,
+    report?: ReportBrowserEvidence,
   ) {
     const policy = this.policy.canOpenUrl(session, url);
     if (!policy.ok) return policy;
-    return this.changeDocument(session, tabId, (page) => page.goto(url));
+
+    return this.changeDocument(
+      session,
+      tabId,
+      (page) => page.goto(url),
+      report,
+      url,
+    );
   }
 
   async reloadTab(session: BrowserSessionContext, tabId: string) {
@@ -108,10 +126,22 @@ export class BrowserService {
     session: BrowserSessionContext,
     tabId: string,
     change: (page: Page) => Promise<unknown>,
+    report?: ReportBrowserEvidence,
+    destination?: string,
   ) {
     return this.withTab(session, tabId, async (tab) => {
       this.observations.invalidate(tab.page);
       const result = await Result.fromPromise(change(tab.page));
+
+      if (destination && this.policy.canAccessTab(session, tab).ok) {
+        report?.({
+          purpose: "navigation",
+          tabId,
+          revision: this.observations.revision(tab.page),
+          destination: new URL(destination).href,
+        });
+      }
+
       return result.ok
         ? Result.Ok(undefined)
         : toolFailure(
@@ -143,22 +173,49 @@ export class BrowserService {
   async getAriaSnapshot(
     session: BrowserSessionContext,
     input: ObservationTarget,
+    report?: ReportBrowserEvidence,
   ) {
-    return this.observe(session, input);
+    return this.observe(session, input, report);
   }
 
-  async findElements(session: BrowserSessionContext, input: ElementSearch) {
-    return this.observe(session, input, input);
+  async findElements(
+    session: BrowserSessionContext,
+    input: ElementSearch,
+    report?: ReportBrowserEvidence,
+  ) {
+    return this.observe(session, input, report, input);
   }
 
   private async observe(
     session: BrowserSessionContext,
     input: ObservationTarget | ElementSearch,
+    report?: ReportBrowserEvidence,
     search?: ElementSearch,
   ) {
     return this.withTab(session, input.tabId, async (tab) => {
       const { page } = tab;
       const latest = this.observations.latest(page, session.sessionId);
+
+      const render = (
+        observation: Parameters<typeof renderObservation>[1],
+        generation: "fresh" | "cached",
+        scope?: Parameters<typeof renderObservation>[2],
+      ) => {
+        const result = renderObservation(tab.id, observation, scope, search);
+        if (result.ok) {
+          report?.({
+            purpose: search ? "search" : "snapshot",
+            tabId: tab.id,
+            revision: this.observations.revision(page),
+            snapshotId: observation.id,
+            generation,
+            wholePage: observation.wholePage && !scope,
+            documentUrl: page.url(),
+          });
+        }
+        return result;
+      };
+
       if (input.snapshotId && latest?.id !== input.snapshotId)
         return staleRef();
 
@@ -187,8 +244,7 @@ export class BrowserService {
           );
         }
 
-        if (!scope.partial)
-          return renderObservation(tab.id, latest, scope, search);
+        if (!scope.partial) return render(latest, "cached", scope);
 
         const fresh = await this.observations.capture(
           page,
@@ -199,31 +255,35 @@ export class BrowserService {
         const currentAccess = this.policy.canAccessTab(session, tab);
         if (!currentAccess.ok) return currentAccess;
 
-        return fresh.ok
-          ? renderObservation(tab.id, fresh.value, undefined, search)
-          : fresh;
+        return fresh.ok ? render(fresh.value, "fresh") : fresh;
       }
 
       if (search && latest && (latest.wholePage || input.snapshotId)) {
-        return renderObservation(tab.id, latest, undefined, search);
+        return render(latest, "cached");
       }
 
       const fresh = await this.observations.capture(page, session.sessionId);
       const access = this.policy.canAccessTab(session, tab);
       if (!access.ok) return access;
 
-      return fresh.ok
-        ? renderObservation(tab.id, fresh.value, undefined, search)
-        : fresh;
+      return fresh.ok ? render(fresh.value, "fresh") : fresh;
     });
   }
 
-  async inspectElement(session: BrowserSessionContext, input: ElementTarget) {
-    return this.readElement(session, input, inspectElement);
+  async inspectElement(
+    session: BrowserSessionContext,
+    input: ElementTarget,
+    report?: ReportBrowserEvidence,
+  ) {
+    return this.readElement(session, input, inspectElement, "element", report);
   }
 
-  async getTextContent(session: BrowserSessionContext, input: ElementTarget) {
-    return this.readElement(session, input, readVisibleText);
+  async getTextContent(
+    session: BrowserSessionContext,
+    input: ElementTarget,
+    report?: ReportBrowserEvidence,
+  ) {
+    return this.readElement(session, input, readVisibleText, "element", report);
   }
 
   async screenshot(
@@ -232,6 +292,7 @@ export class BrowserService {
       | { tabId: string; ref?: never; snapshotId?: never }
       | ElementTarget
     ) & { options?: PageScreenshotOptions },
+    report?: ReportBrowserEvidence,
   ) {
     const { fullPage, clip, ...elementOptions } = input.options ?? {};
     const imageOptions = {
@@ -245,17 +306,35 @@ export class BrowserService {
       `data:image/jpeg;base64,${image.toString("base64")}`;
 
     if (input.ref !== undefined) {
-      return this.readElement(session, input, async (handle) =>
-        encode(await handle.screenshot(imageOptions)),
+      return this.readElement(
+        session,
+        input,
+        async (handle) => encode(await handle.screenshot(imageOptions)),
+        "screenshot",
+        report,
       );
     }
 
     return this.withTab(session, input.tabId, async (tab) => {
+      const revision = this.observations.revision(tab.page);
+      const snapshotId = this.observations.latest(
+        tab.page,
+        session.sessionId,
+      )?.id;
       const result = await Result.fromPromise(
         tab.page.screenshot({ ...imageOptions, fullPage, clip }),
       );
       const access = this.policy.canAccessTab(session, tab);
       if (!access.ok) return access;
+
+      if (result.ok)
+        report?.({
+          purpose: "screenshot",
+          tabId: tab.id,
+          revision,
+          snapshotId,
+        });
+
       return result.ok
         ? Result.Ok(encode(result.value))
         : toolFailure(
@@ -360,12 +439,23 @@ export class BrowserService {
     session: BrowserSessionContext,
     input: ElementTarget,
     read: (element: ElementHandle) => Promise<string | null>,
+    purpose: "element" | "screenshot",
+    report?: ReportBrowserEvidence,
   ) {
-    return this.withElement(session, input, async (element, recheck) => {
+    return this.withElement(session, input, async (element, recheck, tab) => {
       const result = await Result.fromPromise(read(element));
       const current = recheck();
       if (!current.ok) return current;
-      if (result.ok && result.value !== null) return Result.Ok(result.value);
+
+      if (result.ok && result.value !== null) {
+        report?.({
+          purpose,
+          tabId: tab.id,
+          revision: this.observations.revision(tab.page),
+          snapshotId: input.snapshotId,
+        });
+        return Result.Ok(result.value);
+      }
 
       const connected = await Result.fromPromise(
         element.evaluate((node) => node.isConnected),
@@ -394,6 +484,7 @@ export class BrowserService {
     use: (
       element: ElementHandle,
       recheck: () => Result<void>,
+      tab: BrowserTab,
     ) => Promise<Result<T>>,
   ): Promise<Result<T>> {
     return this.withTab(session, input.tabId, async (tab) => {
@@ -435,7 +526,7 @@ export class BrowserService {
 
       try {
         const current = recheck();
-        return current.ok ? await use(target.value, recheck) : current;
+        return current.ok ? await use(target.value, recheck, tab) : current;
       } finally {
         await target.value.dispose().catch(() => undefined);
       }
@@ -464,9 +555,9 @@ export class BrowserService {
   observationEvidence(
     session: BrowserSessionContext,
     tabId: string,
-  ): { revision: number; snapshotId?: string } | undefined {
+  ): ObservationState | undefined {
     const tab = this.resolveAuthorizedTab(session, tabId);
-    if (!tab.ok) return undefined;
+    if (!tab.ok || tab.value.page.isClosed()) return undefined;
 
     return {
       revision: this.observations.revision(tab.value.page),

@@ -2,6 +2,10 @@ import type { z } from "zod";
 import type { Result } from "@/core/Result";
 import type { SessionContext } from "@/core/session";
 import type { BrowserService } from "@/services/browser/BrowserService";
+import type {
+  BrowserEvidence,
+  ReportBrowserEvidence,
+} from "@/services/browser/evidence";
 
 export type ToolDefinition = {
   name: string;
@@ -12,13 +16,16 @@ export type ToolDefinition = {
 export type ToolContext = {
   session: SessionContext;
   browser: BrowserService;
+  reportBrowserEvidence?: ReportBrowserEvidence;
 };
 
 export type ToolResultContent =
   | { type: "text"; content: string }
   | { type: "image"; url: string };
 
-export type ToolResult = Result<ToolResultContent[]>;
+export type ToolResult = Result<ToolResultContent[]> & {
+  evidence?: BrowserEvidence;
+};
 
 export type ToolExecute<T> = (
   ctx: ToolContext,

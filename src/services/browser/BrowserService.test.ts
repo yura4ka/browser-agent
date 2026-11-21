@@ -5,6 +5,7 @@ import { ToolFailure } from "@/core/toolFailure";
 import { createBrowserToolManager } from "@/tools/tools/browser";
 import { BrowserRuntime } from "./BrowserRuntime";
 import { BrowserService } from "./BrowserService";
+import type { BrowserEvidence } from "./evidence";
 import type { BrowserSessionContext } from "./types";
 
 const session = (sessionId: string): BrowserSessionContext => ({
@@ -86,6 +87,63 @@ describe("browser ref contract", () => {
     value(browser.grantTabToSession(first.sessionId, tabId));
     return { page, tabId };
   }
+
+  test("reports fresh and cached evidence at capture, and shared captures invalidate ownership", async () => {
+    const { page, tabId } = await fixture(
+      `<section aria-label="Panel"><button>Apply</button></section>`,
+    );
+    try {
+      const evidence: BrowserEvidence[] = [];
+      const report = (item: BrowserEvidence) => evidence.push(item);
+      const fresh = observation(
+        await browser.getAriaSnapshot(first, { tabId }, report),
+      );
+      const scopeRef = fresh.byName("Panel");
+      const scoped = observation(
+        await browser.getAriaSnapshot(
+          first,
+          {
+            tabId,
+            snapshotId: fresh.snapshotId,
+            scopeRef,
+          },
+          report,
+        ),
+      );
+      expect(scoped.snapshotId).toBe(fresh.snapshotId);
+      expect(evidence).toMatchObject([
+        {
+          purpose: "snapshot",
+          tabId,
+          snapshotId: fresh.snapshotId,
+          generation: "fresh",
+          wholePage: true,
+        },
+        {
+          purpose: "snapshot",
+          tabId,
+          snapshotId: fresh.snapshotId,
+          generation: "cached",
+          wholePage: false,
+        },
+      ]);
+      const state = browser.observationEvidence(first, tabId);
+      expect(state).toBeDefined();
+      expect(evidence[0]).toMatchObject({
+        revision: state?.revision,
+        snapshotId: state?.snapshotId,
+      });
+      value(browser.grantTabToSession(second.sessionId, tabId));
+      value(await browser.getAriaSnapshot(second, { tabId }));
+      expect(
+        browser.observationEvidence(first, tabId)?.snapshotId,
+      ).toBeUndefined();
+      value(browser.revokeTabFromSession(first.sessionId, tabId));
+      expect(browser.observationEvidence(first, tabId)).toBeUndefined();
+    } finally {
+      await page.close();
+    }
+  });
 
   test("scopes duplicate names and acts on iframe refs without refreshing other refs", async () => {
     const { page, tabId } = await fixture(`

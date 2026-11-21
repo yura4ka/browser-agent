@@ -11,6 +11,7 @@ export const screenshotTool = createTool({
     const screenshotResult = await context.browser.screenshot(
       context.session,
       args,
+      context.reportBrowserEvidence,
     );
     if (Result.isErr(screenshotResult)) return screenshotResult;
 

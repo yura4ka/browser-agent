@@ -1,6 +1,7 @@
 import type { ToolCall } from "@/core/messages";
 import { Result } from "@/core/Result";
 import { toolFailure } from "@/core/toolFailure";
+import type { BrowserEvidence } from "@/services/browser/evidence";
 import type { Tool, ToolContext, ToolDefinition, ToolResult } from "./types";
 
 export class ToolManager {
@@ -52,11 +53,20 @@ export class ToolManager {
     }
 
     try {
-      const result = await tool.execute(context, parsedArgs.data);
-      if (!result.ok) return result;
-      return Array.isArray(result.value)
-        ? Result.Ok(result.value)
-        : Result.Ok([result.value]);
+      let evidence: BrowserEvidence | undefined;
+      const result = await tool.execute(
+        {
+          ...context,
+          reportBrowserEvidence: (value) => {
+            evidence = value;
+          },
+        },
+        parsedArgs.data,
+      );
+      const normalized = result.ok
+        ? Result.Ok(Array.isArray(result.value) ? result.value : [result.value])
+        : result;
+      return evidence ? { ...normalized, evidence } : normalized;
     } catch {
       return toolFailure(
         "ACTION_UNCERTAIN",

@@ -7,16 +7,23 @@ import type {
 } from "@/core/messages";
 import { type CanonicalError, Result } from "@/core/Result";
 import type { AgentSession, AgentTurnStatus } from "@/core/session";
+import type { TaskCheckpoint } from "@/core/taskCheckpoint";
 import type { ProviderManager } from "@/providers/ProviderManager";
 import type { LLMUsage, SelectedModel } from "@/providers/types";
 import type { BrowserService } from "@/services/browser/BrowserService";
+import type { BrowserEvidence } from "@/services/browser/evidence";
 import type { ToolManager } from "@/tools/ToolManager";
 import type { ToolResult } from "@/tools/types";
 import type { ContextManager } from "./ContextManager";
+import { continuationCheckpoint, TurnCheckpoint } from "./TurnCheckpoint";
 import { TurnToolRecovery } from "./TurnToolRecovery";
 import type { AgentDeps, AgentEvent } from "./types";
 
 const DEFAULT_MAX_ITERATIONS = 100;
+const REQUIRED_REQUEST_LIMIT =
+  "The provider rejected the saved prompt and current request (including attachments) because they exceed its request limit.";
+
+class RequestLimitError extends Error {}
 
 export class Agent {
   constructor(
@@ -40,35 +47,86 @@ export class Agent {
     const startTime = new Date().toISOString();
     const turnMessages: CanonicalMessage[] = [message];
     const toolSession = { sessionId: deps.session.id, config: deps.config };
-    const recovery = new TurnToolRecovery((tabId) =>
-      this.browser.observationEvidence(toolSession, tabId),
+
+    const lookup = (tabId: string) =>
+      this.browser.observationEvidence(toolSession, tabId);
+
+    const previous = continuationCheckpoint(
+      message,
+      deps.session.turns.at(-1)?.checkpoint,
     );
-    let messages = this.context.buildContext({
-      session: deps.session,
-      newMessage: message,
-    });
+
+    const checkpoint = new TurnCheckpoint(previous);
+
+    const recovery = new TurnToolRecovery(
+      lookup,
+      previous?.pending.map(({ tabId }) => tabId),
+    );
+
+    const evidence = new Map<ToolResultMessage, BrowserEvidence>();
+
+    const finish = (status: AgentTurnStatus, error?: string) =>
+      this.appendTurn(
+        deps.session,
+        selected,
+        startTime,
+        turnMessages,
+        status,
+        error,
+        checkpoint.snapshot(),
+      );
 
     try {
       for (let iteration = 0; iteration < maxIterations; iteration++) {
         if (deps.signal?.aborted) {
-          this.appendTurn(
-            deps.session,
-            selected,
-            startTime,
-            turnMessages,
-            "aborted",
-            "Aborted",
-          );
+          finish("aborted", "Aborted");
           yield { type: "error", error: "Aborted" };
           return;
         }
 
-        recovery.startIteration();
-        const assistantResult = yield* this.streamAssistantMessage(
+        const projection = this.context.buildContext({
+          session: deps.session,
+          newMessage: message,
+          turnMessages,
+          evidence,
+          lookup,
+          activeTab: checkpoint.activeTab,
+          checkpoint: checkpoint.snapshot(),
+          refreshRequired: recovery.needsVerification,
+        });
+
+        if (!projection.ok) {
+          finish("failed", projection.error.message);
+          yield { type: "error", error: projection.error.message };
+          return;
+        }
+
+        let { recoverySnapshots } = projection.value;
+        let assistantResult = yield* this.streamAssistantMessage(
           selected,
           deps,
-          messages,
+          projection.value.messages,
         );
+
+        if (
+          !assistantResult.ok &&
+          assistantResult.error instanceof RequestLimitError
+        ) {
+          if (projection.value.messages.length > 2 && !deps.signal?.aborted) {
+            recoverySnapshots = new Map();
+            assistantResult = yield* this.streamAssistantMessage(
+              selected,
+              deps,
+              [{ role: "system", content: deps.session.systemPrompt }, message],
+            );
+          }
+          if (
+            !assistantResult.ok &&
+            assistantResult.error instanceof RequestLimitError
+          ) {
+            assistantResult = Result.fromCanonical(REQUIRED_REQUEST_LIMIT);
+          }
+        }
 
         if (Result.isErr(assistantResult) || deps.signal?.aborted) {
           const aborted = deps.signal?.aborted;
@@ -76,49 +134,29 @@ export class Agent {
             !aborted && Result.isErr(assistantResult)
               ? assistantResult.error.message
               : "Aborted";
-          this.appendTurn(
-            deps.session,
-            selected,
-            startTime,
-            turnMessages,
-            aborted ? "aborted" : "failed",
-            error,
-          );
+          finish(aborted ? "aborted" : "failed", error);
           yield { type: "error", error };
           return;
         }
 
         const { message: assistantMessage, usage } = assistantResult.value;
+        recovery.startIteration(recoverySnapshots);
         if (usage) {
           this.addUsage(deps.session, usage);
         }
 
         turnMessages.push(assistantMessage);
-        messages = [...messages, assistantMessage];
 
         const toolCalls = assistantMessage.toolCalls ?? [];
         if (toolCalls.length === 0) {
-          this.appendTurn(
-            deps.session,
-            selected,
-            startTime,
-            turnMessages,
-            "completed",
-          );
+          finish("completed");
           yield { type: "done" };
           return;
         }
 
         for (const toolCall of toolCalls) {
           if (deps.signal?.aborted) {
-            this.appendTurn(
-              deps.session,
-              selected,
-              startTime,
-              turnMessages,
-              "aborted",
-              "Aborted",
-            );
+            finish("aborted", "Aborted");
             yield { type: "error", error: "Aborted" };
             return;
           }
@@ -138,24 +176,21 @@ export class Agent {
             toolResult,
           );
           turnMessages.push(toolMessage);
-          messages = [...messages, toolMessage];
+          checkpoint.record(toolCall, toolResult);
+
+          const { evidence: browserEvidence, ...publicResult } = toolResult;
+          if (browserEvidence) evidence.set(toolMessage, browserEvidence);
+
           yield {
             type: "tool-result",
             callId: toolCall.callId,
-            result: toolResult,
+            result: publicResult,
           };
         }
       }
 
       const error = `Agent stopped after ${maxIterations} iterations`;
-      this.appendTurn(
-        deps.session,
-        selected,
-        startTime,
-        turnMessages,
-        "max_iterations",
-        error,
-      );
+      finish("max_iterations", error);
       yield {
         type: "error",
         error,
@@ -164,14 +199,7 @@ export class Agent {
       const message = deps.signal?.aborted
         ? "Aborted"
         : this.errorToMessage(error);
-      this.appendTurn(
-        deps.session,
-        selected,
-        startTime,
-        turnMessages,
-        deps.signal?.aborted ? "aborted" : "failed",
-        message,
-      );
+      finish(deps.signal?.aborted ? "aborted" : "failed", message);
       yield {
         type: "error",
         error: message,
@@ -185,9 +213,13 @@ export class Agent {
     messages: CanonicalMessage[],
   ): AsyncGenerator<
     AgentEvent,
-    Result<{ message: AssistantMessage; usage?: LLMUsage }>,
+    Result<
+      { message: AssistantMessage; usage?: LLMUsage },
+      CanonicalError | RequestLimitError
+    >,
     unknown
   > {
+    let streamedText = false;
     for await (const event of selected.provider.streamChat(
       {
         modelId: selected.model.id,
@@ -199,6 +231,7 @@ export class Agent {
       deps.signal,
     )) {
       if (event.type === "text-delta") {
+        streamedText ||= !!event.text;
         yield { type: "assistant-text", text: event.text };
         continue;
       }
@@ -217,6 +250,13 @@ export class Agent {
       }
 
       if (event.type === "error") {
+        if (
+          !streamedText &&
+          (event.details?.status === 413 ||
+            event.details?.code === "context_length_exceeded")
+        ) {
+          return Result.Err(new RequestLimitError(event.error));
+        }
         return Result.fromCanonical(event.error);
       }
     }
@@ -242,12 +282,14 @@ export class Agent {
     messages: CanonicalMessage[],
     status: AgentTurnStatus,
     error?: string,
+    checkpoint?: TaskCheckpoint,
   ): void {
     session.turns.push({
       startTime,
       endTime: new Date().toISOString(),
       status,
       ...(error ? { error } : {}),
+      ...(checkpoint ? { checkpoint } : {}),
       provider: {
         id: selected.provider.id,
         displayName: selected.provider.displayName,

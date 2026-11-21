@@ -1,6 +1,7 @@
 import z from "zod";
 import type { UserConfig } from "./config";
 import { canonicalMessageSchema } from "./messages";
+import { taskCheckpointSchema } from "./taskCheckpoint";
 
 export type SessionContext = {
   sessionId: string;
@@ -28,6 +29,7 @@ export const agentTurnSchema = z.strictObject({
     displayName: z.string(),
   }),
   messages: z.array(canonicalMessageSchema),
+  checkpoint: taskCheckpointSchema.optional(),
 });
 
 export const agentUsageSchema = z.strictObject({

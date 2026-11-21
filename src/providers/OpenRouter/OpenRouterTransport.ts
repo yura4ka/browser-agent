@@ -162,12 +162,18 @@ export class OpenRouterTransport extends EventStreamAdapter {
 
     if (!response.value.ok) {
       const error = await Result.fromPromise(response.value.json());
-      const message =
-        Result.isOk(error) &&
-        (error.value as { error?: { message?: string } })?.error?.message;
-      return Result.fromCanonical(
-        `${response.value.status} - ${response.value.statusText}. ${message ?? ""}`,
-      );
+      const detail = error.ok
+        ? (
+            error.value as {
+              error?: { message?: string; code?: string | number };
+            }
+          )?.error
+        : undefined;
+      const { status, statusText } = response.value;
+      return Result.fromCanonical({
+        message: `${status} - ${statusText}. ${detail?.message ?? ""}`,
+        code: detail?.code === "context_length_exceeded" ? 413 : status,
+      });
     }
 
     return Result.Ok(response.value);

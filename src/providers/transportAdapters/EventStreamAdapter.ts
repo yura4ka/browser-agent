@@ -37,6 +37,9 @@ export abstract class EventStreamAdapter implements ProviderTransport {
       yield {
         type: "error",
         error: signal?.aborted ? "Stream aborted" : fetchResult.error.message,
+        ...(fetchResult.error.code === 413 && !signal?.aborted
+          ? { details: { kind: "request-limit", status: 413 } }
+          : {}),
       };
       return;
     }

@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import z from "zod";
 import type { UserConfig } from "@/core/config";
 import type { AssistantMessage, UserMessage } from "@/core/messages";
 import { Result } from "@/core/Result";
 import { type AgentSession, EMPTY_AGENT_USAGE } from "@/core/session";
+import { toolFailure } from "@/core/toolFailure";
 import { LLMProvider } from "@/providers/LLMProvider";
 import { ProviderManager } from "@/providers/ProviderManager";
 import type {
@@ -11,8 +15,11 @@ import type {
   LLMStreamEvent,
   ModelDescriptor,
 } from "@/providers/types";
-import type { BrowserService } from "@/services/browser/BrowserService";
+import { BrowserRuntime } from "@/services/browser/BrowserRuntime";
+import { BrowserService } from "@/services/browser/BrowserService";
+import { JsonSessionStore } from "@/storage/JsonSessionStore";
 import { ToolManager } from "@/tools/ToolManager";
+import { createBrowserToolManager } from "@/tools/tools/browser";
 import { createTool } from "@/tools/tools/createTool";
 import { Agent } from "./agent";
 import { ContextManager } from "./ContextManager";
@@ -35,8 +42,12 @@ const testModel: ModelDescriptor = {
   pricing: { input: 0, output: 0 },
 };
 
+type ScriptedResponse =
+  | LLMStreamEvent[]
+  | ((request: ChatRequest) => LLMStreamEvent[]);
+
 class TestProvider extends LLMProvider {
-  constructor(responses: LLMStreamEvent[][], requests: ChatRequest[]) {
+  constructor(responses: ScriptedResponse[], requests: ChatRequest[]) {
     super(
       { id: "test-provider", displayName: "Test Provider" },
       {
@@ -46,7 +57,10 @@ class TestProvider extends LLMProvider {
         streamChat: async function* (request) {
           requests.push(request);
 
-          for (const event of responses.shift() ?? []) {
+          const response = responses.shift();
+          for (const event of (typeof response === "function"
+            ? response(request)
+            : response) ?? []) {
             yield event;
           }
         },
@@ -108,65 +122,7 @@ function assistantMessage(
   };
 }
 
-test("resumed model context pairs older browser calls with safe placeholders without altering saved results", () => {
-  const session = createSession({
-    turns: [
-      {
-        startTime: "2026-01-01T00:00:00.000Z",
-        endTime: "2026-01-01T00:01:00.000Z",
-        status: "completed",
-        provider: { id: "test", displayName: "Test" },
-        model: { id: "test", displayName: "Test" },
-        messages: [
-          userMessage("Previous task"),
-          assistantMessage("", [
-            {
-              toolName: "getHtmlContent",
-              callId: "old-html",
-              args: { tabId: "old" },
-            },
-            {
-              toolName: "getAriaSnapshot",
-              callId: "old-aria",
-              args: { tabId: "old" },
-            },
-          ]),
-          {
-            role: "tool",
-            toolName: "getHtmlContent",
-            toolCallId: "old-html",
-            success: true,
-            content: [
-              { type: "text", text: "<input value='private-old-html'>" },
-            ],
-          },
-          {
-            role: "tool",
-            toolName: "getAriaSnapshot",
-            toolCallId: "old-aria",
-            success: true,
-            content: [{ type: "text", text: "private-old-ref" }],
-          },
-        ],
-      },
-    ],
-  });
-
-  const context = new ContextManager().buildContext({
-    session,
-    newMessage: userMessage("Resume"),
-  });
-  expect(context[0]).toEqual({ role: "system", content: session.systemPrompt });
-  expect(
-    context
-      .filter((message) => message.role === "tool")
-      .map((message) => message.toolCallId),
-  ).toEqual(["old-html", "old-aria"]);
-  expect(JSON.stringify(context)).not.toContain("private-old");
-  expect(JSON.stringify(session.turns)).toContain("private-old");
-});
-
-async function createProviderManager(responses: LLMStreamEvent[][]): Promise<{
+async function createProviderManager(responses: ScriptedResponse[]): Promise<{
   providers: ProviderManager;
   requests: ChatRequest[];
 }> {
@@ -409,7 +365,7 @@ describe("Agent", () => {
       {
         role: "system",
         content:
-          "Previous turn failed with error: provider down. If relevant, recover or ask for clarification instead of assuming the task completed.",
+          "Previous turn status: failed. Do not assume the task completed.",
       },
       userMessage("Try again differently"),
     ]);
@@ -491,3 +447,274 @@ describe("Agent", () => {
     });
   });
 });
+
+function value<T>(result: Result<T>): T {
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
+test("retries a provider request limit without optional history or recovery permission", async () => {
+  const tabId = "tab-aaaaa";
+  let revision = 0;
+  let attempts = 0;
+  const tools = new ToolManager()
+    .addTool(
+      createTool({
+        name: "click",
+        description: "Fixture",
+        argsSchema: z.object({ tabId: z.string() }),
+        execute: async () => {
+          attempts++;
+          return toolFailure("ACTION_UNCERTAIN", "click", "Observe first.");
+        },
+      }),
+    )
+    .addTool(
+      createTool({
+        name: "getAriaSnapshot",
+        description: "Fixture",
+        argsSchema: z.object({ tabId: z.string() }),
+        execute: async (context) => {
+          revision++;
+          context.reportBrowserEvidence?.({
+            purpose: "snapshot",
+            generation: "fresh",
+            wholePage: true,
+            tabId,
+            snapshotId: "fresh",
+            revision,
+            documentUrl: "https://example.test/",
+          });
+          return Result.Ok({ type: "text", content: "Recovery evidence" });
+        },
+      }),
+    );
+  const browser = {
+    observationEvidence: () => ({
+      revision,
+      snapshotId: revision ? "fresh" : undefined,
+    }),
+  } as unknown as BrowserService;
+  const call = (toolName: string, callId: string): LLMStreamEvent[] => [
+    {
+      type: "message-complete",
+      message: assistantMessage("", [{ toolName, callId, args: { tabId } }]),
+    },
+  ];
+  const limited: LLMStreamEvent[] = [
+    {
+      type: "error",
+      error: "limit",
+      details: { kind: "request-limit", status: 413 },
+    },
+  ];
+  const { providers, requests } = await createProviderManager([
+    call("click", "attempt"),
+    call("getAriaSnapshot", "verify"),
+    limited,
+    call("click", "premature"),
+    limited,
+    limited,
+  ]);
+  const session = createSession();
+  const user: UserMessage = {
+    role: "user",
+    content: [
+      { type: "text", text: "Do the task" },
+      { type: "image", imageUrl: "data:image/png;base64,aW1hZ2U=" },
+    ],
+  };
+  const events = await collectEvents(
+    new Agent(providers, tools, new ContextManager(), browser).runTurn(
+      { session, config },
+      user,
+    ),
+  );
+  expect(JSON.stringify(requests[2].messages)).toContain("Recovery evidence");
+  expect(requests[3].messages).toEqual([
+    { role: "system", content: session.systemPrompt },
+    user,
+  ]);
+  expect(JSON.stringify(requests[4].messages)).toContain("VERIFY_REQUIRED");
+  expect(requests[5].messages).toEqual(requests[3].messages);
+  expect(attempts).toBe(1);
+  expect(events.at(-1)).toMatchObject({
+    type: "error",
+    error: expect.stringContaining("including attachments"),
+  });
+});
+
+test("saved checkpoints survive restart without repeating verified work or retrying uncertainty before observation", async () => {
+  let commits = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const committed = new URL(request.url).pathname === "/commit";
+      if (committed) commits++;
+      return new Response(
+        committed ? "<h1>Commit confirmed</h1>" : "<h1>Start</h1>",
+        {
+          headers: { "Content-Type": "text/html" },
+        },
+      );
+    },
+  });
+  const directory = await mkdtemp(join(tmpdir(), "agent-checkpoint-"));
+  const { PLAYWRIGHT_CHROMIUM_EXECUTABLE } = process.env;
+  const runtime = new BrowserRuntime({
+    headless: true,
+    executablePath:
+      PLAYWRIGHT_CHROMIUM_EXECUTABLE || Bun.which("chromium") || undefined,
+  });
+  const localConfig = {
+    ...config,
+    preferences: {
+      ...config.preferences,
+      allowedUrls: [
+        new URL("/", server.url).href,
+        new URL("/commit", server.url).href,
+      ],
+    },
+  };
+  let simulateUncertain = false;
+  class FixtureBrowser extends BrowserService {
+    override async navigateTab(
+      ...args: Parameters<BrowserService["navigateTab"]>
+    ) {
+      const result = await super.navigateTab(...args);
+      if (simulateUncertain && result.ok) {
+        simulateUncertain = false;
+        return toolFailure(
+          "ACTION_UNCERTAIN",
+          "fixture",
+          "Observe before retrying.",
+        );
+      }
+      return result;
+    }
+  }
+  const browser = new FixtureBrowser(runtime);
+  try {
+    for (const uncertain of [false, true]) {
+      simulateUncertain = uncertain;
+      const startCount = commits;
+      const session = createSession({ id: crypto.randomUUID() });
+      const tabId = value(
+        await browser.createTab(
+          { sessionId: session.id, config: localConfig },
+          localConfig.preferences.allowedUrls[0],
+        ),
+      );
+      const tool = (
+        toolName: string,
+        callId: string,
+        args: Record<string, string> = {},
+      ): LLMStreamEvent[] => [
+        {
+          type: "message-complete",
+          message: assistantMessage("", [
+            { toolName, callId, args: { tabId, ...args } },
+          ]),
+        },
+      ];
+      const navigate = (id: string) =>
+        tool("navigate", id, { url: localConfig.preferences.allowedUrls[1] });
+      const observe = (id: string) => tool("getAriaSnapshot", id);
+      const done: LLMStreamEvent[] = [
+        { type: "message-complete", message: assistantMessage("Done") },
+      ];
+      const initial = await createProviderManager(
+        uncertain
+          ? [navigate("commit"), done]
+          : [navigate("commit"), observe("verify"), done],
+      );
+      const newAgent = (providers: ProviderManager) =>
+        new Agent(
+          providers,
+          createBrowserToolManager(),
+          new ContextManager(),
+          browser,
+        );
+      await collectEvents(
+        newAgent(initial.providers).runTurn(
+          { session, config: localConfig },
+          userMessage("Commit once."),
+        ),
+      );
+      expect(commits).toBe(startCount + 1);
+      const checkpoint = session.turns[0].checkpoint;
+      expect(checkpoint?.facts).toHaveLength(uncertain ? 0 : 1);
+      expect(checkpoint?.pending).toHaveLength(uncertain ? 1 : 0);
+      expect(JSON.stringify(checkpoint)).not.toContain(server.url.origin);
+      expect(JSON.stringify(session.turns[0].messages)).not.toContain(
+        "documentUrl",
+      );
+      value(await new JsonSessionStore(directory).saveSession(session));
+
+      // Recreate the agent and reopen the session store. The browser remains
+      // available so the uncertain commit can be inspected without revisiting it.
+      const saved = value(
+        await new JsonSessionStore(directory).getSession(session.id),
+      );
+      if (!saved) throw new Error("Session did not persist");
+      expect(saved.turns[0]).toEqual(session.turns[0]);
+      const resumed = await createProviderManager(
+        uncertain
+          ? [
+              navigate("attempted-retry"),
+              observe("recheck"),
+              (request) =>
+                JSON.stringify(request.messages).includes("Commit confirmed")
+                  ? done
+                  : navigate("repeat-without-confirmation"),
+            ]
+          : [
+              (request) =>
+                JSON.stringify(request.messages).includes(
+                  "destination-observed",
+                )
+                  ? done
+                  : navigate("repeat-without-checkpoint"),
+            ],
+      );
+      await collectEvents(
+        newAgent(resumed.providers).runTurn(
+          { session: saved, config: localConfig },
+          userMessage("Continue"),
+        ),
+      );
+      const firstRequest = JSON.stringify(resumed.requests[0]?.messages);
+      expect(firstRequest).not.toContain("Commit confirmed");
+      if (uncertain) {
+        expect(firstRequest).toContain('\\"outcome\\":\\"uncertain\\"');
+        expect(JSON.stringify(resumed.requests[1]?.messages)).toContain(
+          "VERIFY_REQUIRED",
+        );
+        expect(JSON.stringify(resumed.requests[2]?.messages)).toContain(
+          "Commit confirmed",
+        );
+      } else {
+        expect(firstRequest).toContain("destination-observed");
+      }
+      expect(commits).toBe(startCount + 1);
+
+      const correction = await createProviderManager([done]);
+      await collectEvents(
+        newAgent(correction.providers).runTurn(
+          { session: saved, config: localConfig },
+          userMessage("Actually, do something different."),
+        ),
+      );
+      expect(JSON.stringify(correction.requests[0]?.messages)).not.toContain(
+        "Prior browser progress",
+      );
+      expect(saved.turns.at(-1)?.checkpoint).toBeUndefined();
+    }
+  } finally {
+    const context = await runtime.ensureContext();
+    if (context.ok) await context.value.browser()?.close();
+    server.stop(true);
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 15_000);

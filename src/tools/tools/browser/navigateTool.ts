@@ -12,6 +12,7 @@ export const navigateTool = createTool({
       context.session,
       args.tabId,
       args.url,
+      context.reportBrowserEvidence,
     );
     if (Result.isErr(result)) return result;
 
