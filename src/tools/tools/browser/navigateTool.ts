@@ -17,7 +17,7 @@ export const navigateTool = createTool({
 
     return Result.Ok({
       type: "text",
-      content: `Navigated tab ${args.tabId} to ${args.url}`,
+      content: `Navigation executed on tab ${args.tabId}; verify the current page.`,
     });
   },
 });

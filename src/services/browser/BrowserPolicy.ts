@@ -1,4 +1,5 @@
 import { Result } from "@/core/Result";
+import { toolFailure } from "@/core/toolFailure";
 import type { TabAccessStore } from "./TabAccessStore";
 import type { BrowserSessionContext, BrowserTab } from "./types";
 
@@ -8,7 +9,11 @@ export class BrowserPolicy {
   canOpenUrl(session: BrowserSessionContext, url: string): Result<void> {
     const urlHref = Result.wrap(() => new URL(url).href);
     if (Result.isErr(urlHref))
-      return Result.fromCanonical(`Failed to open URL: "${url}" is not valid`);
+      return toolFailure(
+        "INVALID_ARGS",
+        "url",
+        "Pass a valid URL from getNavigationPolicy.",
+      );
 
     for (const rule of session.config.preferences.allowedUrls) {
       const ruleHref = Result.wrap(() => new URL(rule).href);
@@ -17,7 +22,11 @@ export class BrowserPolicy {
       }
     }
 
-    return Result.fromCanonical(`Failed to open URL: "${url}" is not allowed`);
+    return toolFailure(
+      "ACCESS_DENIED",
+      "url",
+      "Choose an allowed URL from getNavigationPolicy or ask the user.",
+    );
   }
 
   canAccessTab(
@@ -39,8 +48,10 @@ export class BrowserPolicy {
       return Result.Ok(undefined);
     }
 
-    return Result.fromCanonical(
-      `Failed to resolve tab: this session is not authorized for tab "${browserPage.id}"`,
+    return toolFailure(
+      "ACCESS_DENIED",
+      "tabId",
+      "Stop or ask the user for access to the tab.",
     );
   }
 }

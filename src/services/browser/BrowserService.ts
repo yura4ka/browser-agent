@@ -1,32 +1,37 @@
+import { type ElementHandle, errors, type Page } from "playwright";
 import { Result } from "@/core/Result";
+import { toolFailure } from "@/core/toolFailure";
+import {
+  BrowserObservations,
+  renderObservation,
+  staleRef,
+} from "./BrowserObservations";
 import { BrowserPolicy } from "./BrowserPolicy";
 import { BrowserRuntime } from "./BrowserRuntime";
-import type { LocatorDef } from "./locator/schema";
+import { inspectElement, readVisibleText } from "./elementProjection";
 import { TabAccessStore } from "./TabAccessStore";
 import { TabRegistry } from "./TabRegistry";
 import type {
   BrowserSelectOption,
   BrowserSessionContext,
   BrowserTab,
+  ElementSearch,
+  ElementTarget,
+  ObservationTarget,
   PageScreenshotOptions,
   TabInfo,
 } from "./types";
 
 export class BrowserService {
-  private readonly runtime: BrowserRuntime;
-  private readonly registry: TabRegistry;
-  private readonly accessStore: TabAccessStore;
+  private readonly observations = new BrowserObservations();
   private readonly policy: BrowserPolicy;
 
   constructor(
-    runtime: BrowserRuntime = new BrowserRuntime(),
-    registry: TabRegistry = new TabRegistry(),
-    accessStore: TabAccessStore = new TabAccessStore(),
+    private readonly runtime = new BrowserRuntime(),
+    private readonly registry = new TabRegistry(),
+    private readonly accessStore = new TabAccessStore(),
     policy?: BrowserPolicy,
   ) {
-    this.runtime = runtime;
-    this.registry = registry;
-    this.accessStore = accessStore;
     this.policy = policy ?? new BrowserPolicy(this.accessStore);
   }
 
@@ -34,49 +39,51 @@ export class BrowserService {
     session: BrowserSessionContext,
     url: string,
   ): Promise<Result<string>> {
-    const policyResult = this.policy.canOpenUrl(session, url);
-    if (Result.isErr(policyResult)) return policyResult;
+    const policy = this.policy.canOpenUrl(session, url);
+    if (!policy.ok) return policy;
 
-    const contextResult = await this.runtime.ensureContext();
-    if (Result.isErr(contextResult)) return contextResult;
+    const created = await this.runtime.createPage();
+    if (!created.ok) return created;
 
-    const pageResult = await this.runtime.createPage();
-    if (Result.isErr(pageResult)) return pageResult;
+    const page = created.value;
+    const tab = this.registry.createAgentTab(page, session.sessionId);
 
-    const page = pageResult.value;
-    const navigationResult = await this.runtime.navigate(page, url);
-
-    if (Result.isErr(navigationResult)) {
+    if (!tab.ok) {
       await page.close().catch(() => undefined);
-      return navigationResult;
+      return tab;
     }
 
-    const tabResult = this.registry.createAgentTab(page, session.sessionId);
-    if (Result.isErr(tabResult)) {
-      await page.close().catch(() => undefined);
-      return tabResult;
-    }
-
-    return Result.Ok(tabResult.value.id);
+    return this.observations.run(page, async () => {
+      const navigation = await Result.fromPromise(page.goto(url));
+      if (!navigation.ok) {
+        await page.close().catch(() => undefined);
+        return toolFailure(
+          "BROWSER_ERROR",
+          "new tab",
+          "Check the allowed URL or use listTabs to choose another tab.",
+        );
+      }
+      return Result.Ok(tab.value.id);
+    });
   }
 
   async listTabs(session: BrowserSessionContext): Promise<Result<TabInfo[]>> {
-    const syncResult = this.syncState();
-    if (Result.isErr(syncResult)) return syncResult;
-
-    const visibleTabs = this.registry
-      .listAll()
-      .filter((browserPage) => this.canSessionAccessTab(session, browserPage));
+    this.syncState();
 
     const tabs: TabInfo[] = [];
-    for (const browserPage of visibleTabs) {
-      const title = await Result.fromPromise(browserPage.page.title());
 
+    for (const tab of this.registry.listAll()) {
+      if (!this.policy.canAccessTab(session, tab).ok) continue;
+
+      if (!this.policy.canAccessTab(session, tab).ok || tab.page.isClosed())
+        continue;
+      
+      const title = await Result.fromPromise(tab.page.title());
       tabs.push({
-        id: browserPage.id,
-        url: browserPage.page.url(),
-        title: Result.isOk(title) ? title.value : "[title unavailable]",
-        origin: browserPage.origin,
+        id: tab.id,
+        url: tab.page.url(),
+        title: title.ok ? title.value : "[title unavailable]",
+        origin: tab.origin,
       });
     }
 
@@ -87,260 +94,392 @@ export class BrowserService {
     session: BrowserSessionContext,
     tabId: string,
     url: string,
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    return this.runtime.navigate(tabResult.value.page, url);
+  ) {
+    const policy = this.policy.canOpenUrl(session, url);
+    if (!policy.ok) return policy;
+    return this.changeDocument(session, tabId, (page) => page.goto(url));
   }
 
-  async reloadTab(
+  async reloadTab(session: BrowserSessionContext, tabId: string) {
+    return this.changeDocument(session, tabId, (page) => page.reload());
+  }
+
+  private async changeDocument(
     session: BrowserSessionContext,
     tabId: string,
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    return this.runtime.reload(tabResult.value.page);
+    change: (page: Page) => Promise<unknown>,
+  ) {
+    return this.withTab(session, tabId, async (tab) => {
+      this.observations.invalidate(tab.page);
+      const result = await Result.fromPromise(change(tab.page));
+      return result.ok
+        ? Result.Ok(undefined)
+        : toolFailure(
+            "ACTION_UNCERTAIN",
+            "tab navigation",
+            "Observe the affected tab and verify the current page before retrying.",
+          );
+    });
   }
 
   async scrollTab(
     session: BrowserSessionContext,
     input: { tabId: string; deltaX?: number; deltaY?: number },
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    return this.runtime.scroll(tabResult.value.page, {
-      deltaX: input.deltaX,
-      deltaY: input.deltaY,
+  ) {
+    return this.withTab(session, input.tabId, async ({ page }) => {
+      const result = await Result.fromPromise(
+        page.mouse.wheel(input.deltaX ?? 0, input.deltaY ?? 0),
+      );
+      return result.ok
+        ? Result.Ok(undefined)
+        : toolFailure(
+            "ACTION_UNCERTAIN",
+            "tab scroll",
+            "Observe the affected tab before retrying.",
+          );
     });
   }
 
   async getAriaSnapshot(
     session: BrowserSessionContext,
-    input: { tabId: string; locator?: LocatorDef; depth?: number },
-  ): Promise<Result<string>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
+    input: ObservationTarget,
+  ) {
+    return this.observe(session, input);
+  }
 
-    if (!input.locator) {
-      return this.runtime.getPageAreaSnapshot(tabResult.value.page, {
-        depth: input.depth,
-      });
-    }
+  async findElements(session: BrowserSessionContext, input: ElementSearch) {
+    return this.observe(session, input, input);
+  }
 
-    const locator = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
-    );
-    if (Result.isErr(locator)) return locator;
+  private async observe(
+    session: BrowserSessionContext,
+    input: ObservationTarget | ElementSearch,
+    search?: ElementSearch,
+  ) {
+    return this.withTab(session, input.tabId, async (tab) => {
+      const { page } = tab;
+      const latest = this.observations.latest(page, session.sessionId);
+      if (input.snapshotId && latest?.id !== input.snapshotId)
+        return staleRef();
 
-    return this.runtime.getLocatorAriaSnapshot(locator.value, {
-      depth: input.depth,
+      if (input.scopeRef) {
+        const scope = latest?.issued.get(input.scopeRef);
+        if (!latest || !scope) return staleRef("scopeRef");
+
+        const revision = this.observations.revision(page);
+        const locator = page.getByRef(input.scopeRef);
+        const resolved = await Result.fromPromise(locator.count());
+        const access = this.policy.canAccessTab(session, tab);
+        if (!access.ok) return access;
+
+        if (
+          revision !== this.observations.revision(page) ||
+          (resolved.ok && resolved.value !== 1)
+        ) {
+          return staleRef("scopeRef");
+        }
+
+        if (!resolved.ok) {
+          return toolFailure(
+            "BROWSER_ERROR",
+            "scopeRef",
+            "Refresh the affected tab before choosing a scope.",
+          );
+        }
+
+        if (!scope.partial)
+          return renderObservation(tab.id, latest, scope, search);
+
+        const fresh = await this.observations.capture(
+          page,
+          session.sessionId,
+          locator,
+        );
+
+        const currentAccess = this.policy.canAccessTab(session, tab);
+        if (!currentAccess.ok) return currentAccess;
+
+        return fresh.ok
+          ? renderObservation(tab.id, fresh.value, undefined, search)
+          : fresh;
+      }
+
+      if (search && latest && (latest.wholePage || input.snapshotId)) {
+        return renderObservation(tab.id, latest, undefined, search);
+      }
+
+      const fresh = await this.observations.capture(page, session.sessionId);
+      const access = this.policy.canAccessTab(session, tab);
+      if (!access.ok) return access;
+
+      return fresh.ok
+        ? renderObservation(tab.id, fresh.value, undefined, search)
+        : fresh;
     });
   }
 
-  async getHtmlContent(
-    session: BrowserSessionContext,
-    input: { tabId: string; locator?: LocatorDef; maxLength?: number },
-  ): Promise<Result<string>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    if (!input.locator) {
-      return this.runtime.getPageHtmlContent(tabResult.value.page);
-    }
-
-    const locator = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
-    );
-
-    if (Result.isErr(locator)) return locator;
-
-    const htmlResult = await this.runtime.getLocatorHtmlContent(locator.value);
-    if (Result.isErr(htmlResult)) return htmlResult;
-
-    return Result.Ok(this.truncateText(htmlResult.value, input.maxLength));
+  async inspectElement(session: BrowserSessionContext, input: ElementTarget) {
+    return this.readElement(session, input, inspectElement);
   }
 
-  async getTextContent(
-    session: BrowserSessionContext,
-    input: { tabId: string; locator: LocatorDef; maxLength?: number },
-  ): Promise<Result<string>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
-    );
-    if (Result.isErr(locatorResult)) return locatorResult;
-
-    const textResult = await this.runtime.getTextContent(locatorResult.value);
-    if (Result.isErr(textResult)) return textResult;
-
-    return Result.Ok(this.truncateText(textResult.value, input.maxLength));
+  async getTextContent(session: BrowserSessionContext, input: ElementTarget) {
+    return this.readElement(session, input, readVisibleText);
   }
 
   async screenshot(
     session: BrowserSessionContext,
-    input: {
-      tabId: string;
-      locator?: LocatorDef;
-      options?: PageScreenshotOptions;
-    },
-  ): Promise<Result<string>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
+    input: (
+      | { tabId: string; ref?: never; snapshotId?: never }
+      | ElementTarget
+    ) & { options?: PageScreenshotOptions },
+  ) {
+    const { fullPage, clip, ...elementOptions } = input.options ?? {};
+    const imageOptions = {
+      type: "jpeg",
+      quality: 70,
+      scale: "css",
+      ...elementOptions,
+    } as const;
 
-    if (!input.locator) {
-      return this.runtime.getPageScreenshot(
-        tabResult.value.page,
-        input.options ?? {},
+    const encode = (image: Buffer) =>
+      `data:image/jpeg;base64,${image.toString("base64")}`;
+
+    if (input.ref !== undefined) {
+      return this.readElement(session, input, async (handle) =>
+        encode(await handle.screenshot(imageOptions)),
       );
     }
 
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
-    );
-    if (Result.isErr(locatorResult)) return locatorResult;
-
-    return this.runtime.getLocatorScreenshot(
-      locatorResult.value,
-      input.options ?? {},
-    );
+    return this.withTab(session, input.tabId, async (tab) => {
+      const result = await Result.fromPromise(
+        tab.page.screenshot({ ...imageOptions, fullPage, clip }),
+      );
+      const access = this.policy.canAccessTab(session, tab);
+      if (!access.ok) return access;
+      return result.ok
+        ? Result.Ok(encode(result.value))
+        : toolFailure(
+            "BROWSER_ERROR",
+            "tab screenshot",
+            "Check the tab or try with default screenshot options.",
+          );
+    });
   }
 
-  async click(
-    session: BrowserSessionContext,
-    input: { tabId: string; locator: LocatorDef },
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
-    );
-    if (Result.isErr(locatorResult)) return locatorResult;
-
-    return this.runtime.click(locatorResult.value);
+  async click(session: BrowserSessionContext, input: ElementTarget) {
+    return this.actOnElement(session, input, (element) => element.click());
   }
 
   async setChecked(
     session: BrowserSessionContext,
-    input: { tabId: string; locator: LocatorDef; checked: boolean },
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
+    input: ElementTarget & { checked: boolean },
+  ) {
+    return this.actOnElement(session, input, (element) =>
+      element.setChecked(input.checked),
     );
-    if (Result.isErr(locatorResult)) return locatorResult;
-
-    return this.runtime.setChecked(locatorResult.value, input.checked);
   }
 
   async fillText(
     session: BrowserSessionContext,
-    input: { tabId: string; locator: LocatorDef; text: string },
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
+    input: ElementTarget & { text: string },
+  ) {
+    return this.actOnElement(session, input, (element) =>
+      element.fill(input.text),
     );
-    if (Result.isErr(locatorResult)) return locatorResult;
-
-    return this.runtime.fillText(locatorResult.value, input.text);
   }
 
-  async clear(
-    session: BrowserSessionContext,
-    input: { tabId: string; locator: LocatorDef },
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
-    );
-    if (Result.isErr(locatorResult)) return locatorResult;
-
-    return this.runtime.clear(locatorResult.value);
+  async clear(session: BrowserSessionContext, input: ElementTarget) {
+    return this.actOnElement(session, input, (element) => element.fill(""));
   }
 
-  async highlight(
-    session: BrowserSessionContext,
-    input: { tabId: string; locator: LocatorDef },
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
+  async scrollIntoView(session: BrowserSessionContext, input: ElementTarget) {
+    return this.actOnElement(
+      session,
+      input,
+      (element) => element.scrollIntoViewIfNeeded(),
+      false,
     );
-    if (Result.isErr(locatorResult)) return locatorResult;
-
-    return this.runtime.highlight(locatorResult.value);
-  }
-
-  async scrollIntoView(
-    session: BrowserSessionContext,
-    input: { tabId: string; locator: LocatorDef },
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
-    );
-    if (Result.isErr(locatorResult)) return locatorResult;
-
-    return this.runtime.scrollIntoView(locatorResult.value);
   }
 
   async selectOption(
     session: BrowserSessionContext,
-    input: { tabId: string; locator: LocatorDef } & BrowserSelectOption,
-  ): Promise<Result<void>> {
-    const tabResult = this.resolveAuthorizedTab(session, input.tabId);
-    if (Result.isErr(tabResult)) return tabResult;
-
-    const locatorResult = this.runtime.resolveLocator(
-      tabResult.value.page,
-      input.locator,
+    input: ElementTarget & BrowserSelectOption,
+  ) {
+    const option =
+      input.type === "value"
+        ? input.value
+        : input.type === "label"
+          ? { label: input.label }
+          : { index: input.index };
+    return this.actOnElement(session, input, (element) =>
+      element.selectOption(option),
     );
-    if (Result.isErr(locatorResult)) return locatorResult;
+  }
 
-    return this.runtime.selectOption(locatorResult.value, input);
+  private async actOnElement(
+    session: BrowserSessionContext,
+    input: ElementTarget,
+    action: (element: ElementHandle) => Promise<unknown>,
+    checkEnabled = true,
+  ) {
+    return this.withElement(session, input, async (element, recheck) => {
+      if (checkEnabled) {
+        const enabled = await Result.fromPromise(element.isEnabled());
+        const current = recheck();
+        if (!current.ok) return current;
+
+        if (enabled.ok && !enabled.value) {
+          return toolFailure(
+            "NOT_ACTIONABLE",
+            "ref is disabled",
+            "Observe the current state and retry only if the element becomes enabled.",
+          );
+        }
+      }
+
+      const connected = await Result.fromPromise(
+        element.evaluate((node) => node.isConnected),
+      );
+      const current = recheck();
+      if (!current.ok) return current;
+      if (!connected.ok || !connected.value) return staleRef("ref");
+
+      const result = await Result.fromPromise(action(element));
+
+      return result.ok
+        ? Result.Ok(undefined)
+        : toolFailure(
+            "ACTION_UNCERTAIN",
+            "element action",
+            "Observe the affected tab and verify whether the action took effect before retrying.",
+          );
+    });
+  }
+
+  private async readElement(
+    session: BrowserSessionContext,
+    input: ElementTarget,
+    read: (element: ElementHandle) => Promise<string | null>,
+  ) {
+    return this.withElement(session, input, async (element, recheck) => {
+      const result = await Result.fromPromise(read(element));
+      const current = recheck();
+      if (!current.ok) return current;
+      if (result.ok && result.value !== null) return Result.Ok(result.value);
+
+      const connected = await Result.fromPromise(
+        element.evaluate((node) => node.isConnected),
+      );
+      if (!connected.ok || !connected.value) return staleRef("ref");
+
+      if (result.ok) {
+        return toolFailure(
+          "NOT_ACTIONABLE",
+          "ref is not readable",
+          "Observe the element again and use a visible target.",
+        );
+      }
+
+      return toolFailure(
+        "BROWSER_ERROR",
+        "element reader",
+        "Observe the element again or use a different reading strategy.",
+      );
+    });
+  }
+
+  private async withElement<T>(
+    session: BrowserSessionContext,
+    input: ElementTarget,
+    use: (
+      element: ElementHandle,
+      recheck: () => Result<void>,
+    ) => Promise<Result<T>>,
+  ): Promise<Result<T>> {
+    return this.withTab(session, input.tabId, async (tab) => {
+      const { page } = tab;
+
+      const recheck = () => {
+        const access = this.policy.canAccessTab(session, tab);
+        if (!access.ok) return access;
+
+        const current = this.observations.latest(page, session.sessionId);
+
+        if (!page.isClosed() && current?.id === input.snapshotId && current.issued.has(input.ref))
+          return Result.Ok(undefined); 
+      
+          return staleRef();
+      };
+
+      const current = recheck();
+      if (!current.ok) return current;
+     
+      const target = await Result.fromPromise(
+        page.getByRef(input.ref).elementHandle({ timeout: 400 }),
+      );
+
+      if (!target.ok) {
+        const current = recheck();
+        if (!current.ok) return current;
+        if (target.error instanceof errors.TimeoutError) return staleRef("ref");
+        return toolFailure(
+          "BROWSER_ERROR",
+          "ref resolution",
+          "Refresh the affected tab before choosing a target.",
+        );
+      }
+
+      try {
+        const current = recheck();
+        return current.ok ? await use(target.value, recheck) : current;
+      } finally {
+        await target.value.dispose().catch(() => undefined);
+      }
+    });
+  }
+
+  private async withTab<T>(
+    session: BrowserSessionContext,
+    tabId: string,
+    use: (tab: BrowserTab) => Promise<Result<T>>,
+  ): Promise<Result<T>> {
+    const tab = this.resolveAuthorizedTab(session, tabId);
+    if (!tab.ok) return tab;
+
+    return this.observations.run(tab.value.page, async () => {
+      const current = this.resolveAuthorizedTab(session, tabId);
+      if (!current.ok) return current;
+
+      if (current.value.page !== tab.value.page)
+        return staleRef("tab document");
+
+      return use(current.value);
+    });
+  }
+
+  observationEvidence(
+    session: BrowserSessionContext,
+    tabId: string,
+  ): { revision: number; snapshotId?: string } | undefined {
+    const tab = this.resolveAuthorizedTab(session, tabId);
+    if (!tab.ok) return undefined;
+
+    return {
+      revision: this.observations.revision(tab.value.page),
+      snapshotId: this.observations.latest(tab.value.page, session.sessionId)
+        ?.id,
+    };
   }
 
   grantTabToSession(sessionId: string, tabId: string): Result<void> {
-    const syncResult = this.syncState();
-    if (Result.isErr(syncResult)) return syncResult;
-
-    const tabResult = this.registry.getById(tabId);
-    if (Result.isErr(tabResult)) {
-      return Result.fromCanonical(
-        `Failed to grant tab: tab "${tabId}" was not found`,
-      );
-    }
-
-    return this.accessStore.grant(sessionId, tabResult.value.id);
+    this.syncState();
+    const tab = this.registry.getById(tabId);
+    return tab.ok ? this.accessStore.grant(sessionId, tabId) : tab;
   }
 
   revokeTabFromSession(sessionId: string, tabId: string): Result<void> {
+    const tab = this.registry.getById(tabId);
+    if (tab.ok) this.observations.invalidate(tab.value.page);
     return this.accessStore.revoke(sessionId, tabId);
   }
 
@@ -348,42 +487,30 @@ export class BrowserService {
     session: BrowserSessionContext,
     tabId: string,
   ): Result<BrowserTab> {
-    const syncResult = this.syncState();
-    if (Result.isErr(syncResult)) return syncResult;
-
+    this.syncState();
     const tab = this.registry.getById(tabId);
-    if (Result.isErr(tab)) return tab;
+    if (!tab.ok)
+      return toolFailure(
+        "TAB_UNAVAILABLE",
+        "tabId",
+        "Use listTabs to choose an accessible tab.",
+      );
 
-    const accessResult = this.policy.canAccessTab(session, tab.value);
-    if (Result.isErr(accessResult)) return accessResult;
+    const access = this.policy.canAccessTab(session, tab.value);
+    if (access.ok) return tab;
 
-    return Result.Ok(tab.value);
-  }
-
-  private syncState(): Result<void> {
-    const livePagesResult = this.runtime.listLivePages();
-    if (Result.isErr(livePagesResult)) return livePagesResult;
-
-    const syncResult = this.registry.syncWithLivePages(livePagesResult.value);
-    if (Result.isErr(syncResult)) return syncResult;
-
-    const knownTabIds = new Set(this.registry.listAll().map((page) => page.id));
-    return this.accessStore.pruneUnknownTabs(knownTabIds);
-  }
-
-  private canSessionAccessTab(
-    session: BrowserSessionContext,
-    browserPage: BrowserTab,
-  ): boolean {
-    const accessResult = this.policy.canAccessTab(session, browserPage);
-    return Result.isOk(accessResult);
-  }
-
-  private truncateText(text: string, maxLength?: number): string {
-    if (!maxLength || text.length <= maxLength) {
-      return text;
+    if (this.observations.latest(tab.value.page, session.sessionId)) {
+      this.observations.invalidate(tab.value.page);
     }
+    
+    return access;
+  }
 
-    return `${text.slice(0, maxLength)}\n[truncated to ${maxLength} characters]`;
+  private syncState(): void {
+    const pages = this.runtime.listLivePages();
+    this.registry.syncWithLivePages(pages);
+    this.accessStore.pruneUnknownTabs(
+      new Set(this.registry.listAll().map((tab) => tab.id)),
+    );
   }
 }

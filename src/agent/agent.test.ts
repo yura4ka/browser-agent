@@ -108,6 +108,64 @@ function assistantMessage(
   };
 }
 
+test("resumed model context pairs older browser calls with safe placeholders without altering saved results", () => {
+  const session = createSession({
+    turns: [
+      {
+        startTime: "2026-01-01T00:00:00.000Z",
+        endTime: "2026-01-01T00:01:00.000Z",
+        status: "completed",
+        provider: { id: "test", displayName: "Test" },
+        model: { id: "test", displayName: "Test" },
+        messages: [
+          userMessage("Previous task"),
+          assistantMessage("", [
+            {
+              toolName: "getHtmlContent",
+              callId: "old-html",
+              args: { tabId: "old" },
+            },
+            {
+              toolName: "getAriaSnapshot",
+              callId: "old-aria",
+              args: { tabId: "old" },
+            },
+          ]),
+          {
+            role: "tool",
+            toolName: "getHtmlContent",
+            toolCallId: "old-html",
+            success: true,
+            content: [
+              { type: "text", text: "<input value='private-old-html'>" },
+            ],
+          },
+          {
+            role: "tool",
+            toolName: "getAriaSnapshot",
+            toolCallId: "old-aria",
+            success: true,
+            content: [{ type: "text", text: "private-old-ref" }],
+          },
+        ],
+      },
+    ],
+  });
+
+  const context = new ContextManager().buildContext({
+    session,
+    newMessage: userMessage("Resume"),
+  });
+  expect(context[0]).toEqual({ role: "system", content: session.systemPrompt });
+  expect(
+    context
+      .filter((message) => message.role === "tool")
+      .map((message) => message.toolCallId),
+  ).toEqual(["old-html", "old-aria"]);
+  expect(JSON.stringify(context)).not.toContain("private-old");
+  expect(JSON.stringify(session.turns)).toContain("private-old");
+});
+
 async function createProviderManager(responses: LLMStreamEvent[][]): Promise<{
   providers: ProviderManager;
   requests: ChatRequest[];
@@ -424,7 +482,12 @@ describe("Agent", () => {
       toolCallId: "call-1",
       toolName: "missing_tool",
       success: false,
-      content: [{ type: "text", text: "Tool not found: missing_tool" }],
+      content: [
+        {
+          type: "text",
+          text: "INVALID_ARGS: tool name (Choose a registered tool.)",
+        },
+      ],
     });
   });
 });

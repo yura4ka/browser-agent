@@ -1,5 +1,6 @@
 import type { ToolCall } from "@/core/messages";
 import { Result } from "@/core/Result";
+import { toolFailure } from "@/core/toolFailure";
 import type { Tool, ToolContext, ToolDefinition, ToolResult } from "./types";
 
 export class ToolManager {
@@ -21,7 +22,11 @@ export class ToolManager {
   async execute(context: ToolContext, toolCall: ToolCall): Promise<ToolResult> {
     const tool = this.tools.get(toolCall.toolName);
     if (!tool) {
-      return Result.fromCanonical(`Tool not found: ${toolCall.toolName}`);
+      return toolFailure(
+        "INVALID_ARGS",
+        "tool name",
+        "Choose a registered tool.",
+      );
     }
 
     const argsResult = this.parseArgs(toolCall.args);
@@ -31,30 +36,34 @@ export class ToolManager {
 
     const parsedArgs = tool.argsSchema.safeParse(argsResult.value);
     if (!parsedArgs.success) {
-      return Result.fromCanonical(
-        `Invalid args for tool: ${tool.name}`,
-        parsedArgs.error.message,
+      const path = parsedArgs.error.issues[0]?.path ?? [];
+      const fields = path
+        .filter(
+          (part): part is string =>
+            typeof part === "string" && /^[a-zA-Z]\w{0,30}$/.test(part),
+        )
+        .join("/");
+
+      return toolFailure(
+        "INVALID_ARGS",
+        fields || "arguments",
+        "Match the tool schema and remove unsupported fields.",
       );
     }
 
-    const executeResult = await Result.fromPromise(
-      tool.execute(context, parsedArgs.data),
-    );
-    if (Result.isErr(executeResult)) {
-      return Result.fromCanonical(
-        `Tool execution failed: ${tool.name}`,
-        this.errorToMessage(executeResult.error),
+    try {
+      const result = await tool.execute(context, parsedArgs.data);
+      if (!result.ok) return result;
+      return Array.isArray(result.value)
+        ? Result.Ok(result.value)
+        : Result.Ok([result.value]);
+    } catch {
+      return toolFailure(
+        "ACTION_UNCERTAIN",
+        "tool execution",
+        "If the tool could have changed state, verify the outcome before retrying.",
       );
     }
-
-    const resultValue = executeResult.value;
-    if (Result.isErr(resultValue)) {
-      return resultValue;
-    }
-
-    return Array.isArray(resultValue.value)
-      ? Result.Ok(resultValue.value)
-      : Result.Ok([resultValue.value]);
   }
 
   private parseArgs(args: unknown): Result<unknown> {
@@ -64,17 +73,13 @@ export class ToolManager {
 
     const parsed = Result.wrap(() => JSON.parse(args));
     if (Result.isErr(parsed)) {
-      return Result.fromCanonical("Invalid JSON in tool args");
+      return toolFailure(
+        "INVALID_ARGS",
+        "arguments",
+        "Pass a valid JSON object matching the tool schema.",
+      );
     }
 
     return Result.Ok(parsed.value);
-  }
-
-  private errorToMessage(error: unknown): string {
-    if (error instanceof Error) {
-      return error.message;
-    }
-
-    return String(error);
   }
 }

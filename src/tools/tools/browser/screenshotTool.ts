@@ -4,7 +4,8 @@ import { screenshotOptionsSchema } from "./schemas";
 
 export const screenshotTool = createTool({
   name: "screenshot",
-  description: "Take a screenshot of a page or a locator.",
+  description:
+    "Take a screenshot of a tab or a current element ref. Use only when visual evidence is necessary.",
   argsSchema: screenshotOptionsSchema,
   execute: async (context, args) => {
     const screenshotResult = await context.browser.screenshot(

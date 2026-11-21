@@ -21,26 +21,7 @@ import type { ChatGPTAccountService } from "@/services/chatgpt/ChatGPTAccountSer
 import type { SignInOptions } from "@/services/chatgpt/oauth";
 import { JsonSessionStore } from "@/storage/JsonSessionStore";
 import type { AgentSessionSummary, SessionStore } from "@/storage/SessionStore";
-import { ToolManager } from "@/tools/ToolManager";
-import {
-  clearTool,
-  clickTool,
-  fillTextTool,
-  getAriaSnapshotTool,
-  getHtmlContentTool,
-  getNavigationPolicyTool,
-  getTextContentTool,
-  highlightTool,
-  listTabsTool,
-  navigateTool,
-  newTabTool,
-  reloadTool,
-  scrollIntoViewTool,
-  scrollTool,
-  selectOptionTool,
-  setCheckedTool,
-} from "@/tools/tools/browser";
-import { screenshotTool } from "@/tools/tools/browser/screenshotTool";
+import { createBrowserToolManager } from "@/tools/tools/browser";
 import { ChatService } from "./ChatService";
 
 export type AppControllerDeps = {
@@ -412,7 +393,7 @@ export class AppController {
 
   private createChatService(): ChatService {
     const browser = new BrowserService();
-    const tools = this.createToolManager();
+    const tools = createBrowserToolManager();
     const agent = new Agent(
       this.providers,
       tools,
@@ -421,27 +402,6 @@ export class AppController {
     );
 
     return new ChatService(this.sessions, agent, this.config);
-  }
-
-  private createToolManager(): ToolManager {
-    return new ToolManager()
-      .addTool(clearTool)
-      .addTool(clickTool)
-      .addTool(fillTextTool)
-      .addTool(getAriaSnapshotTool)
-      .addTool(getHtmlContentTool)
-      .addTool(getNavigationPolicyTool)
-      .addTool(getTextContentTool)
-      .addTool(screenshotTool)
-      .addTool(highlightTool)
-      .addTool(listTabsTool)
-      .addTool(navigateTool)
-      .addTool(newTabTool)
-      .addTool(reloadTool)
-      .addTool(scrollIntoViewTool)
-      .addTool(scrollTool)
-      .addTool(selectOptionTool)
-      .addTool(setCheckedTool);
   }
 
   private async getOrCreateSessionId(

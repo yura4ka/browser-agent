@@ -85,4 +85,4 @@ export const ariaRoles = [
   "treeitem",
 ] as const;
 
-export const areaRoleEnum = z.enum(ariaRoles);
+export const ariaRoleSchema = z.enum(ariaRoles);

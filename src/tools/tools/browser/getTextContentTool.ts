@@ -1,11 +1,12 @@
 import { Result } from "@/core/Result";
 import { createTool } from "../createTool";
-import { maxLengthSchema, tabLocatorArgsSchema } from "./schemas";
+import { elementTargetArgsSchema } from "./schemas";
 
 export const getTextContentTool = createTool({
   name: "getTextContent",
-  description: "Get text content for a locator.",
-  argsSchema: tabLocatorArgsSchema.extend({ maxLength: maxLengthSchema }),
+  description:
+    "Read bounded visible text for a current element ref, excluding field values and editable content.",
+  argsSchema: elementTargetArgsSchema,
   execute: async (context, args) => {
     const result = await context.browser.getTextContent(context.session, args);
     if (Result.isErr(result)) return result;

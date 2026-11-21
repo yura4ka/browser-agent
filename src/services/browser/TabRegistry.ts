@@ -23,6 +23,7 @@ export class TabRegistry {
   }
 
   createAgentTab(page: Page, sessionId: string): Result<BrowserTab> {
+    const index = this.tabs.findIndex((tab) => tab.page === page);
     const tab: BrowserTab = {
       id: this.generateTabId(),
       origin: "agent",
@@ -30,7 +31,8 @@ export class TabRegistry {
       page,
     };
 
-    this.tabs.push(tab);
+    if (index === -1) this.tabs.push(tab);
+    else this.tabs[index] = tab;
     return Result.Ok(tab);
   }
 

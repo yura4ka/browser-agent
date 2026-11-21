@@ -1,68 +1,79 @@
 import z from "zod";
-import { locatorSchema } from "@/services/browser/locator/schema";
+import { ariaRoleSchema } from "@/services/browser/ariaRoles";
 
-export const tabIdArgsSchema = z.object({ tabId: z.string() }).strict();
+const id = z.string().min(1).max(80);
+export const tabIdArgsSchema = z.strictObject({ tabId: id });
+export const elementTargetArgsSchema = tabIdArgsSchema.extend({
+  snapshotId: id,
+  ref: id,
+});
 
-export const tabLocatorArgsSchema = z
-  .object({
-    tabId: z.string(),
-    locator: locatorSchema,
+const scopeArgsSchema = tabIdArgsSchema.extend({
+  snapshotId: id.optional().describe("Current snapshot ID for the tab."),
+  scopeRef: id
+    .optional()
+    .describe("A returned container ref; requires snapshotId."),
+});
+
+export const observationArgsSchema = scopeArgsSchema
+  .refine(({ scopeRef, snapshotId }) => !!scopeRef === !!snapshotId, {
+    path: ["scopeRef", "snapshotId"],
   })
-  .strict();
+  .meta({
+    dependentRequired: { scopeRef: ["snapshotId"], snapshotId: ["scopeRef"] },
+  });
 
-export const optionalLocatorArgsSchema = z
-  .object({
-    tabId: z.string(),
-    locator: locatorSchema.optional(),
+export const findElementsArgsSchema = scopeArgsSchema
+  .extend({
+    text: z.string().trim().min(1).max(200).optional(),
+    role: ariaRoleSchema.or(z.literal("iframe")).optional(),
   })
-  .strict();
-
-export const maxLengthSchema = z.number().int().min(1).max(200_000).optional();
-export const depthSchema = z.number().int().min(0).max(20).optional();
+  .refine(({ text, role }) => !!text || !!role, { path: ["text", "role"] })
+  .refine(({ scopeRef, snapshotId }) => !scopeRef || !!snapshotId, {
+    path: ["snapshotId"],
+  })
+  .meta({
+    anyOf: [{ required: ["text"] }, { required: ["role"] }],
+    dependentRequired: { scopeRef: ["snapshotId"] },
+  });
 
 export const selectOptionArgsSchema = z.discriminatedUnion("type", [
-  z
-    .object({
-      tabId: z.string(),
-      locator: locatorSchema,
-      type: z.literal("value"),
-      value: z.string(),
-    })
-    .strict(),
-  z
-    .object({
-      tabId: z.string(),
-      locator: locatorSchema,
-      type: z.literal("label"),
-      label: z.string(),
-    })
-    .strict(),
-  z
-    .object({
-      tabId: z.string(),
-      locator: locatorSchema,
-      type: z.literal("index"),
-      index: z.number().int().min(0),
-    })
-    .strict(),
+  elementTargetArgsSchema.extend({
+    type: z.literal("value"),
+    value: z.string(),
+  }),
+  elementTargetArgsSchema.extend({
+    type: z.literal("label"),
+    label: z.string(),
+  }),
+  elementTargetArgsSchema.extend({
+    type: z.literal("index"),
+    index: z.number().int().min(0),
+  }),
 ]);
 
-export const screenshotOptionsSchema = optionalLocatorArgsSchema.extend({
-  options: z
-    .object({
-      animations: z.enum(["disabled", "allow"]).optional(),
-      timeout: z.number().optional(),
-      fullPage: z.boolean().optional(),
-      clip: z
-        .object({
-          x: z.number().int().min(0),
-          y: z.number().int().min(0),
-          width: z.number().int().min(0),
-          height: z.number().int().min(0),
-        })
-        .strict()
-        .optional(),
-    })
-    .strict()
-    .optional(),
+const elementScreenshotOptions = z.strictObject({
+  animations: z.enum(["disabled", "allow"]).optional(),
+  timeout: z.number().min(1).max(5000).optional(),
 });
+
+export const screenshotOptionsSchema = z.union([
+  tabIdArgsSchema.extend({
+    options: elementScreenshotOptions
+      .extend({
+        fullPage: z.boolean().optional(),
+        clip: z
+          .strictObject({
+            x: z.number().int().min(0),
+            y: z.number().int().min(0),
+            width: z.number().int().min(1),
+            height: z.number().int().min(1),
+          })
+          .optional(),
+      })
+      .optional(),
+  }),
+  elementTargetArgsSchema.extend({
+    options: elementScreenshotOptions.optional(),
+  }),
+]);

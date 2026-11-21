@@ -13,6 +13,7 @@ import type { BrowserService } from "@/services/browser/BrowserService";
 import type { ToolManager } from "@/tools/ToolManager";
 import type { ToolResult } from "@/tools/types";
 import type { ContextManager } from "./ContextManager";
+import { TurnToolRecovery } from "./TurnToolRecovery";
 import type { AgentDeps, AgentEvent } from "./types";
 
 const DEFAULT_MAX_ITERATIONS = 100;
@@ -38,6 +39,10 @@ export class Agent {
     const maxIterations = deps.maxIterations ?? DEFAULT_MAX_ITERATIONS;
     const startTime = new Date().toISOString();
     const turnMessages: CanonicalMessage[] = [message];
+    const toolSession = { sessionId: deps.session.id, config: deps.config };
+    const recovery = new TurnToolRecovery((tabId) =>
+      this.browser.observationEvidence(toolSession, tabId),
+    );
     let messages = this.context.buildContext({
       session: deps.session,
       newMessage: message,
@@ -58,6 +63,7 @@ export class Agent {
           return;
         }
 
+        recovery.startIteration();
         const assistantResult = yield* this.streamAssistantMessage(
           selected,
           deps,
@@ -120,15 +126,11 @@ export class Agent {
           yield { type: "tool-call", call: toolCall };
           deps.signal?.throwIfAborted();
 
-          const toolResult = await this.tools.execute(
-            {
-              browser: this.browser,
-              session: {
-                sessionId: deps.session.id,
-                config: deps.config,
-              },
-            },
-            toolCall,
+          const toolResult = await recovery.execute(toolCall, () =>
+            this.tools.execute(
+              { browser: this.browser, session: toolSession },
+              toolCall,
+            ),
           );
 
           const toolMessage = this.createToolResultMessage(

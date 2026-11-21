@@ -1,6 +1,14 @@
 import type { CanonicalMessage, UserMessage } from "@/core/messages";
 import type { AgentSession, AgentTurn } from "@/core/session";
 
+const pastBrowserObservations = new Set([
+  "getAriaSnapshot",
+  "findElements",
+  "getHtmlContent",
+  "getTextContent",
+  "inspectElement",
+]);
+
 export class ContextManager {
   buildContext(input: {
     session: AgentSession;
@@ -15,7 +23,22 @@ export class ContextManager {
     for (let i = 0; i < input.session.turns.length; i++) {
       const turn = input.session.turns[i];
       for (const message of turn.messages) {
-        if (input.session.turns.length - i > 3)
+        if (
+          message.role === "tool" &&
+          pastBrowserObservations.has(message.toolName)
+        ) {
+          // Keep historical call/result pairing without replaying old refs,
+          // unsanitized pre-migration snapshots, or retired HTML reads.
+          context.push({
+            ...message,
+            content: [
+              {
+                type: "text",
+                text: "Past browser observation omitted; observe the tab again for current evidence.",
+              },
+            ],
+          });
+        } else if (input.session.turns.length - i > 3)
           context.push(this.removeImagesFromMessage(message));
         else context.push(message);
       }
