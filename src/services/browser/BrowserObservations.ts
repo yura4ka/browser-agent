@@ -1,5 +1,6 @@
-import type { Locator, Page } from "playwright";
+import type { Frame, Locator, Page } from "playwright";
 import z from "zod";
+import { browserDebug, browserDebugEnabled } from "@/core/browserDebug";
 import { Result } from "@/core/Result";
 import { toolFailure } from "@/core/toolFailure";
 import { projectElement, utf8Length } from "./elementProjection";
@@ -38,7 +39,6 @@ type Entry = {
 type Node = {
   entry: Entry;
   parent?: Node;
-  path: string;
   depth: number;
   children: Node[];
   partial: boolean;
@@ -56,8 +56,18 @@ type Observation = {
 type PageState = {
   queue: Promise<void>;
   revision: number;
+  tabId?: string;
   observation?: Observation;
 };
+
+type InvalidationReason =
+  | "snapshot-start"
+  | "navigation-start"
+  | "reload-start"
+  | "frame-navigated"
+  | "page-closed"
+  | "access-revoked"
+  | "access-denied";
 
 export function staleRef(target = "snapshotId/ref") {
   return toolFailure(
@@ -77,15 +87,49 @@ export class BrowserObservations {
     const state = { queue: Promise.resolve(), revision: 0 };
     this.pages.set(page, state);
 
-    page.on("framenavigated", () => this.invalidate(page));
-    page.on("framedetached", () => this.invalidate(page));
-    page.once("close", () => this.invalidate(page));
+    // Keep URL comparisons local; never write addresses or parameters to logs.
+    const frameUrls = new WeakMap<Frame, string>();
+    if (browserDebugEnabled()) {
+      for (const frame of page.frames()) frameUrls.set(frame, frame.url());
+      page.on("frameattached", (frame) => frameUrls.set(frame, frame.url()));
+    }
+    page.on("framenavigated", (frame) => {
+      const main = frame === page.mainFrame();
+      if (!browserDebugEnabled()) {
+        if (main) this.invalidate(page, "frame-navigated");
+        return;
+      }
+      const previous = frameUrls.get(frame);
+      const current = frame.url();
+      frameUrls.set(frame, current);
+      const change = {
+        frame: main ? "main" : "subframe",
+        urlChanged: previous === undefined ? undefined : previous !== current,
+        queryOnly:
+          previous === undefined ? undefined : queryOnly(previous, current),
+      };
+      if (main) {
+        this.invalidate(page, "frame-navigated", change);
+        return;
+      }
+      browserDebug("observation.frame-ignored", {
+        tabId: this.pages.get(page)?.tabId,
+        reason: "frame-navigated",
+        ...change,
+      });
+    });
+    page.once("close", () => this.invalidate(page, "page-closed"));
 
     return state;
   }
 
-  async run<T>(page: Page, operation: () => Promise<T>): Promise<T> {
+  async run<T>(
+    page: Page,
+    tabId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
     const state = this.state(page);
+    state.tabId = tabId;
     const result = state.queue.then(operation);
     state.queue = result.then(
       () => undefined,
@@ -94,10 +138,21 @@ export class BrowserObservations {
     return result;
   }
 
-  invalidate(page: Page): void {
+  invalidate(
+    page: Page,
+    reason: InvalidationReason,
+    fields?: Record<string, unknown>,
+  ): void {
     const state = this.pages.get(page);
     if (!state) return;
     state.revision++;
+    browserDebug("observation.invalidated", {
+      tabId: state.tabId,
+      reason,
+      revision: state.revision,
+      snapshotId: state.observation?.id,
+      ...fields,
+    });
     state.observation = undefined;
   }
 
@@ -116,15 +171,23 @@ export class BrowserObservations {
     scope?: Locator,
   ): Promise<Result<Observation>> {
     const state = this.state(page);
-    this.invalidate(page);
+    this.invalidate(page, "snapshot-start");
 
     const revision = state.revision;
     const snapshot = await Result.fromPromise(
       (scope ?? page).ariaSnapshotJSON({ mode: "ai", timeout: 5000 }),
     );
 
-    if (state.revision !== revision || page.isClosed())
+    if (state.revision !== revision || page.isClosed()) {
+      browserDebug("snapshot.interrupted", {
+        tabId: state.tabId,
+        stage: "capture",
+        revision,
+        currentRevision: state.revision,
+        closed: page.isClosed(),
+      });
       return staleRef("tab document");
+    }
 
     if (Result.isErr(snapshot) || !Array.isArray(snapshot.value)) {
       return toolFailure(
@@ -140,8 +203,16 @@ export class BrowserObservations {
       () => state.revision === revision,
     );
 
-    if (state.revision !== revision || page.isClosed())
+    if (state.revision !== revision || page.isClosed()) {
+      browserDebug("snapshot.interrupted", {
+        tabId: state.tabId,
+        stage: "normalize",
+        revision,
+        currentRevision: state.revision,
+        closed: page.isClosed(),
+      });
       return staleRef("tab document");
+    }
 
     const observation = {
       ...tree,
@@ -152,6 +223,12 @@ export class BrowserObservations {
     };
 
     state.observation = observation;
+    browserDebug("snapshot.captured", {
+      tabId: state.tabId,
+      revision,
+      snapshotId: observation.id,
+      wholePage: observation.wholePage,
+    });
 
     return Result.Ok(observation);
   }
@@ -163,7 +240,7 @@ export class BrowserObservations {
   ) {
     const roots: Node[] = [];
     const candidates: { entry: Entry; name?: string }[] = [];
-    const queue: { raw: unknown; parent?: Node; index: number }[] = [];
+    const queue: { raw: unknown; parent?: Node }[] = [];
     let partial = false;
 
     function enqueue(children: unknown[], parent?: Node) {
@@ -176,21 +253,22 @@ export class BrowserObservations {
       }
 
       for (let index = 0; index < Math.min(room, children.length); index++)
-        queue.push({ raw: children[index], parent, index });
+        queue.push({ raw: children[index], parent });
     }
 
     enqueue(raw);
 
-    for (const { raw, parent, index } of queue) {
+    for (const { raw, parent } of queue) {
       const parsed = ariaNode.safeParse(raw);
       if (!parsed.success) continue;
 
       const { role, ref, name, text, children, ...state } = parsed.data;
+      // Playwright nests each subframe's snapshot under its iframe node.
+      // Keep the iframe and all of its descendants out of the ref inventory.
+      if (role === "iframe") continue;
       const entry: Entry = { role, ref, state };
-      const path = parent ? `${parent.path}.${index + 1}` : `${index + 1}`;
       const node = {
         entry,
-        path,
         parent,
         depth: (parent?.depth ?? 0) + 1,
         children: [],
@@ -254,16 +332,55 @@ export class BrowserObservations {
   }
 }
 
-function* walk(roots: Node[], maxDepth: number, depth = 1): Generator<Node> {
+function queryOnly(previous: string, current: string): boolean | undefined {
+  const before = URL.parse(previous);
+  const after = URL.parse(current);
+  if (!before || !after) return undefined;
+  if (before.href === after.href) return false;
+  before.search = "";
+  after.search = "";
+  return before.href === after.href;
+}
+
+function isLayoutWrapper({ role, name, text, state }: Entry): boolean {
+  return role === "generic" && !name && !text && !Object.keys(state).length;
+}
+
+function* walk(
+  roots: Node[],
+  maxDepth: number,
+  collapseWrappers: boolean,
+  scope?: Node,
+  depth = 0,
+): Generator<{ node: Node; depth: number }> {
   for (const node of roots) {
-    yield node;
-    if (depth < maxDepth) yield* walk(node.children, maxDepth, depth + 1);
+    const collapsed =
+      collapseWrappers && node !== scope && isLayoutWrapper(node.entry);
+    if (!collapsed) yield { node, depth };
+    const childDepth = collapsed ? depth : depth + 1;
+    if (childDepth < maxDepth)
+      yield* walk(node.children, maxDepth, collapseWrappers, scope, childDepth);
   }
+}
+
+function searchContext(node: Node): string[] {
+  const parents: string[] = [];
+  for (
+    let parent = node.parent;
+    parent && parents.length < 2;
+    parent = parent.parent
+  ) {
+    if (isLayoutWrapper(parent.entry)) continue;
+    const { role, name } = parent.entry;
+    parents.unshift(name ? `${role} ${name.slice(0, 64)}` : role);
+  }
+  return parents;
 }
 
 export function renderObservation(
   tabId: string,
   observation: Observation,
+  generation: "fresh" | "cached",
   scope?: Node,
   search?: ElementSearch,
 ): Result<string> {
@@ -272,13 +389,18 @@ export function renderObservation(
   const bytes = search ? 4200 : 7200;
   const maxDepth = search ? storedDepthLimit : 6;
   const query = search?.text?.trim().replace(/\s+/g, " ").toLowerCase();
-  const header = { tabId, snapshotId: observation.id };
+  const header = {
+    tabId,
+    snapshotId: observation.id,
+    generation,
+    ...(scope ? { scopeRef: scope.entry.ref } : {}),
+  };
   const entries: string[] = [];
   const shown: Node[] = [];
   let truncated = scope ? scope.partial : observation.partial;
   let used = utf8Length(JSON.stringify(header)) + 200;
 
-  for (const node of walk(roots, maxDepth)) {
+  for (const { node, depth } of walk(roots, maxDepth, !search, scope)) {
     const { state, ...entry } = node.entry;
 
     if (
@@ -292,32 +414,17 @@ export function renderObservation(
     )
       continue;
 
-    if (
-      !search &&
-      node.children.length &&
-      node.depth - (scope?.depth ?? 1) + 1 >= maxDepth
-    )
+    if (!search && node.children.length && depth + 1 >= maxDepth)
       truncated = true;
 
-    const parentContext: string[] = [];
-
-    for (
-      let parent = node.parent;
-      parent && parentContext.length < 2;
-      parent = parent.parent
-    ) {
-      parentContext.unshift(
-        parent.entry.role +
-          (parent.entry.name ? ` ${parent.entry.name.slice(0, 64)}` : ""),
-      );
-    }
-
-    const line = JSON.stringify({
-      path: node.path,
-      ...entry,
-      ...(Object.keys(state).length ? { state } : {}),
-      ...(parentContext.length ? { under: parentContext } : {}),
-    });
+    const under = search ? searchContext(node) : [];
+    const line =
+      (search ? "" : "  ".repeat(depth)) +
+      JSON.stringify({
+        ...entry,
+        ...(Object.keys(state).length ? { state } : {}),
+        ...(under.length ? { under } : {}),
+      });
 
     const size = utf8Length(line) + 1;
 
@@ -355,7 +462,9 @@ export function renderObservation(
         ...(truncated
           ? {
               truncated: true,
-              next: "Scope to a returned container or narrow the search.",
+              next: search
+                ? "Narrow the text, role, or container scope."
+                : "Search by text or role, or scope to a relevant returned container.",
             }
           : search && entries.length > 1
             ? { next: "Choose a candidate only when context distinguishes it." }

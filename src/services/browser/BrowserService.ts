@@ -1,4 +1,5 @@
 import { type ElementHandle, errors, type Page } from "playwright";
+import { browserDebug } from "@/core/browserDebug";
 import { Result } from "@/core/Result";
 import { toolFailure } from "@/core/toolFailure";
 import {
@@ -55,7 +56,7 @@ export class BrowserService {
       return tab;
     }
 
-    return this.observations.run(page, async () => {
+    return this.observations.run(page, tab.value.id, async () => {
       const navigation = await Result.fromPromise(page.goto(url));
       if (!navigation.ok) {
         await page.close().catch(() => undefined);
@@ -130,7 +131,10 @@ export class BrowserService {
     destination?: string,
   ) {
     return this.withTab(session, tabId, async (tab) => {
-      this.observations.invalidate(tab.page);
+      this.observations.invalidate(
+        tab.page,
+        destination ? "navigation-start" : "reload-start",
+      );
       const result = await Result.fromPromise(change(tab.page));
 
       if (destination && this.policy.canAccessTab(session, tab).ok) {
@@ -142,13 +146,19 @@ export class BrowserService {
         });
       }
 
-      return result.ok
-        ? Result.Ok(undefined)
-        : toolFailure(
-            "ACTION_UNCERTAIN",
-            "tab navigation",
-            "Observe the affected tab and verify the current page before retrying.",
-          );
+      if (result.ok) return Result.Ok(undefined);
+      browserDebug("navigation.uncertain", {
+        tabId,
+        action: destination ? "navigate" : "reload",
+        revision: this.observations.revision(tab.page),
+        timeout: result.error instanceof errors.TimeoutError,
+        closed: tab.page.isClosed(),
+      });
+      return toolFailure(
+        "ACTION_UNCERTAIN",
+        "tab navigation",
+        "Observe the affected tab and verify the current page before retrying.",
+      );
     });
   }
 
@@ -199,9 +209,15 @@ export class BrowserService {
       const render = (
         observation: Parameters<typeof renderObservation>[1],
         generation: "fresh" | "cached",
-        scope?: Parameters<typeof renderObservation>[2],
+        scope?: Parameters<typeof renderObservation>[3],
       ) => {
-        const result = renderObservation(tab.id, observation, scope, search);
+        const result = renderObservation(
+          tab.id,
+          observation,
+          generation,
+          scope,
+          search,
+        );
         if (result.ok) {
           report?.({
             purpose: search ? "search" : "snapshot",
@@ -525,8 +541,12 @@ export class BrowserService {
       }
 
       try {
+        const owner = await Result.fromPromise(target.value.ownerFrame());
         const current = recheck();
-        return current.ok ? await use(target.value, recheck, tab) : current;
+        if (!current.ok) return current;
+        if (!owner.ok || owner.value !== page.mainFrame())
+          return staleRef("ref");
+        return await use(target.value, recheck, tab);
       } finally {
         await target.value.dispose().catch(() => undefined);
       }
@@ -541,7 +561,7 @@ export class BrowserService {
     const tab = this.resolveAuthorizedTab(session, tabId);
     if (!tab.ok) return tab;
 
-    return this.observations.run(tab.value.page, async () => {
+    return this.observations.run(tab.value.page, tabId, async () => {
       const current = this.resolveAuthorizedTab(session, tabId);
       if (!current.ok) return current;
 
@@ -574,7 +594,7 @@ export class BrowserService {
 
   revokeTabFromSession(sessionId: string, tabId: string): Result<void> {
     const tab = this.registry.getById(tabId);
-    if (tab.ok) this.observations.invalidate(tab.value.page);
+    if (tab.ok) this.observations.invalidate(tab.value.page, "access-revoked");
     return this.accessStore.revoke(sessionId, tabId);
   }
 
@@ -595,7 +615,7 @@ export class BrowserService {
     if (access.ok) return tab;
 
     if (this.observations.latest(tab.value.page, session.sessionId)) {
-      this.observations.invalidate(tab.value.page);
+      this.observations.invalidate(tab.value.page, "access-denied");
     }
 
     return access;

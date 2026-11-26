@@ -20,7 +20,7 @@ export class JsonSessionStore implements SessionStore {
     input: CreateSessionInput,
   ): Promise<Result<AgentSession>> {
     const session: AgentSession = {
-      id: input.id ?? crypto.randomUUID(),
+      id: input.id ?? `${Date.now()}-${crypto.randomUUID()}`,
       title: input.title ?? "Untitled session",
       systemPrompt: input.systemPrompt ?? SYSTEM_PROMPT,
       selectedModel: input.selectedModel,

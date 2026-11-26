@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { BrowserContext } from "playwright";
 import type { Result } from "@/core/Result";
 import { ToolFailure } from "@/core/toolFailure";
@@ -34,11 +34,11 @@ function failure(result: Result<unknown>) {
 function observation(result: Result<string>) {
   const text = value(result);
   const [header, ...lines] = text.split("\n").map((line) => JSON.parse(line));
-  const entries: { role: string; ref?: string; name?: string; path: string }[] =
-    lines;
+  const entries: { role: string; ref?: string; name?: string }[] = lines;
   return {
     text,
     snapshotId: header.snapshotId as string,
+    generation: header.generation,
     status: header.status,
     truncated: header.truncated,
     entries,
@@ -111,6 +111,8 @@ describe("browser ref contract", () => {
         ),
       );
       expect(scoped.snapshotId).toBe(fresh.snapshotId);
+      expect(fresh.generation).toBe("fresh");
+      expect(scoped.generation).toBe("cached");
       expect(evidence).toMatchObject([
         {
           purpose: "snapshot",
@@ -145,13 +147,52 @@ describe("browser ref contract", () => {
     }
   });
 
-  test("scopes duplicate names and acts on iframe refs without refreshing other refs", async () => {
+  test("debug logs correlate query-only navigations without recording the URL", async () => {
+    const { page, tabId } = await fixture("");
+    const flag = "BROWSER_AGENT_DEBUG";
+    const previous = process.env[flag];
+    process.env[flag] = "1";
+    const stderr = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const url = "https://example.test/private-page";
+      await page.route(url, (route) =>
+        route.fulfill({ body: "<h1>Hello</h1>" }),
+      );
+      await page.goto(url);
+      const snapshot = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      const navigated = page.waitForEvent("framenavigated");
+      await page.evaluate(() =>
+        history.replaceState(null, "", "?private=secret"),
+      );
+      await navigated;
+
+      const logs = stderr.mock.calls.map(([line]) => JSON.parse(line));
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          event: "observation.invalidated",
+          reason: "frame-navigated",
+          frame: "main",
+          urlChanged: true,
+          queryOnly: true,
+          tabId,
+          snapshotId: snapshot.snapshotId,
+        }),
+      );
+      expect(JSON.stringify(logs)).not.toMatch(/example\.test|private|secret/);
+    } finally {
+      stderr.mockRestore();
+      if (previous === undefined) delete process.env[flag];
+      else process.env[flag] = previous;
+      await page.close();
+    }
+  });
+
+  test("scopes duplicate names without refreshing other refs", async () => {
     const { page, tabId } = await fixture(`
       <section aria-label="North"><button onclick="this.textContent='North clicked'">Save [1]</button></section>
-      <section aria-label="South"><button onclick="this.textContent='South clicked'">Save [1]</button></section>
-      <iframe srcdoc="<button onclick=&quot;this.textContent='Frame clicked'&quot;>Frame save</button>"></iframe>`);
-    const frameButton = page.frameLocator("iframe").getByRole("button");
-    await frameButton.waitFor();
+      <section aria-label="South"><button onclick="this.textContent='South clicked'">Save [1]</button></section>`);
 
     const overview = observation(
       await browser.getAriaSnapshot(first, { tabId }),
@@ -162,7 +203,7 @@ describe("browser ref contract", () => {
     );
     expect(both.status).toBe("AMBIGUOUS_TARGET");
     expect(both.snapshotId).toBe(snapshotId);
-    expect(new Set(both.entries.map((entry) => entry.path)).size).toBe(2);
+    expect(new Set(both.entries.map((entry) => entry.ref)).size).toBe(2);
     expect(both.text).toContain("region South");
     expect(
       failure(await browser.findElements(first, { tabId, text: ".*" })),
@@ -190,13 +231,6 @@ describe("browser ref contract", () => {
         ref: target.byName("Save [1]"),
       }),
     );
-    value(
-      await browser.click(first, {
-        tabId,
-        snapshotId,
-        ref: overview.byName("Frame save"),
-      }),
-    );
     expect(
       await page
         .getByRole("region", { name: "North" })
@@ -209,15 +243,65 @@ describe("browser ref contract", () => {
         .getByRole("button")
         .innerText(),
     ).toBe("South clicked");
-    expect(await frameButton.innerText()).toBe("Frame clicked");
     await page.close();
   });
 
-  test("stales refs after refresh, navigation, iframe navigation, detach or close", async () => {
+  test("omits iframe content and keeps main-page refs through iframe navigation and detach", async () => {
     const { page, tabId } = await fixture(
-      `<button>Same</button><iframe srcdoc="<button>Inner</button>"></iframe>`,
+      `<button onclick="this.textContent='Main clicked'">Main action</button>
+      <iframe title="Embedded page" srcdoc="<button>Embedded action</button>"></iframe>`,
     );
-    await page.frameLocator("iframe").getByRole("button").waitFor();
+    const iframe = page.locator("iframe");
+    const frame = page.frameLocator("iframe");
+    await frame.getByRole("button", { name: "Embedded action" }).waitFor();
+
+    // Navigate the iframe after Playwright has built the raw tree but before
+    // the service finishes capturing it.
+    const capture = page.ariaSnapshotJSON.bind(page);
+    const spy = spyOn(page, "ariaSnapshotJSON").mockImplementationOnce(
+      async (options) => {
+        const raw = await capture(options);
+        await iframe.evaluate((node) =>
+          node.setAttribute("srcdoc", "<button>Replacement action</button>"),
+        );
+        await frame
+          .getByRole("button", { name: "Replacement action" })
+          .waitFor();
+        return raw;
+      },
+    );
+    try {
+      const overview = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      expect(overview.text).not.toMatch(/Embedded|Replacement/);
+      expect(overview.entries.some(({ role }) => role === "iframe")).toBe(
+        false,
+      );
+      expect(
+        failure(
+          await browser.findElements(first, { tabId, text: "Embedded action" }),
+        ),
+      ).toBe("NO_MATCH");
+
+      const detached = page.waitForEvent("framedetached");
+      await iframe.evaluate((node) => node.remove());
+      await detached;
+      const target = {
+        tabId,
+        snapshotId: overview.snapshotId,
+        ref: overview.byName("Main action"),
+      };
+      value(await browser.click(first, target));
+      expect(await page.getByRole("button").innerText()).toBe("Main clicked");
+    } finally {
+      spy.mockRestore();
+      await page.close();
+    }
+  });
+
+  test("stales refs after a fresh snapshot, element replacement, main navigation or close", async () => {
+    const { page, tabId } = await fixture("<button>Same</button>");
     const original = observation(
       await browser.getAriaSnapshot(first, { tabId }),
     );
@@ -240,22 +324,6 @@ describe("browser ref contract", () => {
       .getByRole("button", { name: "Same" })
       .evaluate((node) => node.replaceWith(node.cloneNode(true)));
     expect(failure(await browser.click(first, newerTarget))).toBe("STALE_REF");
-    const innerTarget = {
-      tabId,
-      snapshotId: newer.snapshotId,
-      ref: newer.byName("Inner"),
-    };
-    await page
-      .locator("iframe")
-      .evaluate((frame) =>
-        frame.setAttribute("srcdoc", "<button>Replacement</button>"),
-      );
-    await page
-      .frameLocator("iframe")
-      .getByRole("button", { name: "Replacement" })
-      .waitFor();
-    expect(failure(await browser.click(first, innerTarget))).toBe("STALE_REF");
-
     const replacement = observation(
       await browser.getAriaSnapshot(first, { tabId }),
     );
@@ -302,6 +370,52 @@ describe("browser ref contract", () => {
     await page.close();
   });
 
+  test("compact overview preserves meaningful hierarchy and fresh captures reveal click effects", async () => {
+    const wrappers = "<div>".repeat(8);
+    const { page, tabId } = await fixture(`
+      <main><section aria-label="Location">
+        ${wrappers}<button onclick="document.querySelector('dialog').showModal()">Change city</button>${"</div>".repeat(8)}
+        <button aria-label="Unavailable" disabled>Unavailable</button>
+        <dialog aria-label="Choose a city"><button>Lviv</button></dialog>
+      </section></main>`);
+    try {
+      const before = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      expect(before.text).not.toMatch(/"path"|"under"/);
+      expect(before.text).toMatch(/^ {4}\{.*"name":"Change city"/m);
+      expect(before.text).toContain('"disabled":true');
+      expect(before.text).not.toContain("Lviv");
+
+      const click = {
+        tabId,
+        snapshotId: before.snapshotId,
+        ref: before.byName("Change city"),
+      };
+      value(await browser.click(first, click));
+      const cached = observation(
+        await browser.getAriaSnapshot(first, {
+          tabId,
+          snapshotId: before.snapshotId,
+          scopeRef: before.byName("Location"),
+        }),
+      );
+      expect(cached.generation).toBe("cached");
+      expect(cached.snapshotId).toBe(before.snapshotId);
+      expect(cached.text).not.toContain("Lviv");
+
+      const after = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      expect(after.generation).toBe("fresh");
+      expect(after.snapshotId).not.toBe(before.snapshotId);
+      expect(after.byName("Lviv")).toBeTruthy();
+      expect(failure(await browser.click(first, click))).toBe("STALE_REF");
+    } finally {
+      await page.close();
+    }
+  });
+
   test("bounds overview entries, never issues omitted refs, and search can retrieve one", async () => {
     const { page, tabId } = await fixture(`
       <main>${Array.from({ length: 160 }, (_, i) => `<button>Entry ${i}</button>`).join("")}</main>`);
@@ -317,6 +431,7 @@ describe("browser ref contract", () => {
     );
     const ref = last.byName("Entry 159");
     expect(last.snapshotId).toBe(overview.snapshotId);
+    expect(last.generation).toBe("cached");
     value(
       await browser.click(first, { tabId, snapshotId: last.snapshotId, ref }),
     );
@@ -479,6 +594,29 @@ describe("browser ref contract", () => {
         { browser, session: first },
         { toolName, args, callId: "test" },
       );
+    const missingClick = await execute("click", { tabId: "tab-old" });
+    expect(missingClick).toMatchObject({
+      ok: false,
+      error: {
+        message: "INVALID_ARGS: click",
+        hint: "Provide the required fields: snapshotId, ref.",
+      },
+    });
+    const missingUrl = await execute("navigate", { tabId: "tab-old" });
+    expect(missingUrl).toMatchObject({
+      ok: false,
+      error: { hint: "Provide the required fields: url." },
+    });
+    const unsupported = await execute("click", {
+      tabId: "tab-old",
+      snapshotId: "s-old",
+      ref: "e1",
+      unexpected: "private-value",
+    });
+    expect(unsupported).toMatchObject({
+      ok: false,
+      error: { hint: "Remove unsupported fields from the arguments." },
+    });
     for (const name of [
       "click",
       "fillText",
