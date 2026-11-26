@@ -8,40 +8,45 @@ const models = [
 const seeds = new Set([0, 1, 2]);
 const timeoutMs = 300_000;
 const watchdogMs = timeoutMs + 30_000;
+const betweenRunsMs = 5_000;
+const modelOrSiteChangeMs = 10_000;
 
 export function runMatrixCases() {
-  return models.flatMap((model) =>
-    benchmarkManifest.cases
-      .filter(
-        ({ site, difficulty, seed }) =>
-          seeds.has(seed) &&
-          !(
-            model === "mistralai/ministral-8b-2512" &&
-            site === "information-retrieval" &&
-            difficulty === "easy" &&
-            seed === 0
-          ),
-      )
-      .map(({ site, difficulty, seed }) => ({
-        label: `${model} / ${site} / ${difficulty} / seed ${seed}`,
-        args: [
-          "--provider",
-          "openrouter",
-          "--model",
-          model,
-          "--site",
-          site,
-          "--difficulty",
-          difficulty,
-          "--seed",
-          String(seed),
-          "--port",
-          "0",
-          "--timeout-ms",
-          String(timeoutMs),
-        ],
-      })),
+  const casesBySite = Map.groupBy(
+    benchmarkManifest.cases.filter(
+      ({ seed }) => seeds.has(seed),
+    ),
+    ({ site }) => site,
   );
+
+  return Array.from(casesBySite)
+    .flatMap(([site, cases]) =>
+      models.flatMap((model) =>
+        cases.map(({ difficulty, seed }) => ({
+          model,
+          site,
+          seed,
+          difficulty,
+          label: `${model} / ${site} / ${difficulty} / seed ${seed}`,
+          args: [
+            "--provider",
+            "openrouter",
+            "--model",
+            model,
+            "--site",
+            site,
+            "--difficulty",
+            difficulty,
+            "--seed",
+            String(seed),
+            "--port",
+            "0",
+            "--timeout-ms",
+            String(timeoutMs),
+          ],
+        })),
+      ),
+    );
 }
 
 async function runMatrix(args: string[]): Promise<number> {
@@ -60,7 +65,20 @@ async function runMatrix(args: string[]): Promise<number> {
   }
 
   const failures: string[] = [];
-  for (const [index, { label, args: runArgs }] of matrix.entries()) {
+  for (const [
+    index,
+    { model, site, label, args: runArgs },
+  ] of matrix.entries()) {
+    const previous = matrix[index - 1];
+    if (previous) {
+      const delayMs =
+        model !== previous.model || site !== previous.site
+          ? modelOrSiteChangeMs
+          : betweenRunsMs;
+      console.log(`Waiting ${delayMs / 1000}s before the next run...`);
+      await Bun.sleep(delayMs);
+    }
+
     console.log(`\n[${index + 1}/${matrix.length}] ${label}`);
     let failure: string;
     try {

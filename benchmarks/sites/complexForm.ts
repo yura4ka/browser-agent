@@ -166,7 +166,6 @@ function renderSuccess(): string {
   <h1>Dispatch Request Submitted</h1>
   <p>Submission captured for scoring.</p>
   <section role="dialog" aria-modal="true"><h2>Confirmation</h2><p>Final success state reached after intake and review.</p></section>
-  <a href="/capture?format=json">View captured payload</a>
 </main>`;
 }
 

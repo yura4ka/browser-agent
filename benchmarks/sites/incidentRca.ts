@@ -329,7 +329,6 @@ function renderSuccess(): string {
   <h1>Incident RCA Submitted</h1>
   <p>Submission captured for scoring.</p>
   <section role="dialog" aria-modal="true"><h2>Confirmation</h2><p>Final RCA payload recorded.</p></section>
-  <a href="/capture?format=json">View captured payload</a>
 </main>`;
 }
 
