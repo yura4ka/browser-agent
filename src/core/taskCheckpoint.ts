@@ -22,7 +22,7 @@ export const taskCheckpointSchema = z
         z.strictObject({
           tabId: browserTabIdSchema,
           kind: z.literal("destination-observed"),
-          action: z.enum(["navigate", "newTab"]),
+          action: z.enum(["navigate", "newTab", "click"]),
           observedBy: z.literal("getAriaSnapshot"),
         }),
       )
@@ -33,7 +33,12 @@ export const taskCheckpointSchema = z
           tabId: browserTabIdSchema,
           action: z.enum([...browserMutations, "newTab"]),
           outcome: z.enum(["executed", "uncertain"]),
-          condition: z.literal("observe-requested-destination").optional(),
+          condition: z
+            .enum([
+              "observe-requested-destination",
+              "observe-click-destination",
+            ])
+            .optional(),
         }),
       )
       .max(8),

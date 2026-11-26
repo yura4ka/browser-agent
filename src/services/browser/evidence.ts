@@ -13,6 +13,7 @@ export type BrowserEvidence =
       generation: "fresh" | "cached";
       wholePage: boolean;
       documentUrl: string;
+      signature?: bigint;
     })
   | (EvidenceOrigin & { purpose: "element" | "screenshot" })
   | (EvidenceOrigin & { purpose: "navigation"; destination: string });

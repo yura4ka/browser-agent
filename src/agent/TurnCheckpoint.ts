@@ -33,7 +33,7 @@ export class TurnCheckpoint {
   private readonly pending: TaskCheckpoint["pending"];
   private readonly destinations = new Map<
     string,
-    { url: string; revision: number }
+    { url: string; revision: number; pending: Pending }
   >();
 
   constructor(previous?: TaskCheckpoint) {
@@ -65,14 +65,14 @@ export class TurnCheckpoint {
         evidence.documentUrl === destination.url
       ) {
         this.destinations.delete(tabId);
-        const index = this.pending.findLastIndex(
-          (item) =>
-            item.tabId === tabId &&
-            item.condition === "observe-requested-destination",
-        );
+        const index = this.pending.lastIndexOf(destination.pending);
         if (index < 0) return;
         const [pending] = this.pending.splice(index, 1);
-        if (pending.action !== "navigate" && pending.action !== "newTab")
+        if (
+          pending.action !== "navigate" &&
+          pending.action !== "newTab" &&
+          pending.action !== "click"
+        )
           return;
         this.facts.push({
           tabId,
@@ -100,10 +100,14 @@ export class TurnCheckpoint {
       this.destinations.delete(tabId);
     }
     if (navigation) {
-      pending.condition = "observe-requested-destination";
+      pending.condition =
+        action === "click"
+          ? "observe-click-destination"
+          : "observe-requested-destination";
       this.destinations.set(tabId, {
         url: navigation.destination,
         revision: navigation.revision,
+        pending,
       });
     }
     this.pending.push(pending);

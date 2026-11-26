@@ -5,7 +5,7 @@ import { findElementsArgsSchema } from "./schemas";
 export const findElementsTool = createTool({
   name: "findElements",
   description:
-    "Find candidate refs by literal name/text, ARIA role, or both, including entries omitted from a truncated overview. Results may be cached; refresh with getAriaSnapshot({tabId}) to check for UI changes. Optionally narrow by current scopeRef and snapshotId. Does not act or search inside iframes.",
+    "Find refs in the current observation, including entries omitted from a truncated overview. Requires text, role, or both. scopeRef is optional, requires snapshotId, and cannot replace text or role. Matches may be non-actionable text. Does not search linked pages or iframes. Use a fresh getAriaSnapshot({tabId}) to verify UI changes.",
   argsSchema: findElementsArgsSchema,
   execute: async (context, args) => {
     const result = await context.browser.findElements(

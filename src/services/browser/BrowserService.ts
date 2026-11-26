@@ -218,18 +218,19 @@ export class BrowserService {
           scope,
           search,
         );
-        if (result.ok) {
-          report?.({
-            purpose: search ? "search" : "snapshot",
-            tabId: tab.id,
-            revision: this.observations.revision(page),
-            snapshotId: observation.id,
-            generation,
-            wholePage: observation.wholePage && !scope,
-            documentUrl: page.url(),
-          });
-        }
-        return result;
+        if (!result.ok) return result;
+
+        report?.({
+          purpose: search ? "search" : "snapshot",
+          tabId: tab.id,
+          revision: this.observations.revision(page),
+          snapshotId: observation.id,
+          generation,
+          wholePage: observation.wholePage && !scope,
+          documentUrl: page.url(),
+          signature: result.value.signature,
+        });
+        return Result.Ok(result.value.content);
       };
 
       if (input.snapshotId && latest?.id !== input.snapshotId)
@@ -361,8 +362,18 @@ export class BrowserService {
     });
   }
 
-  async click(session: BrowserSessionContext, input: ElementTarget) {
-    return this.actOnElement(session, input, (element) => element.click());
+  async click(
+    session: BrowserSessionContext,
+    input: ElementTarget,
+    report?: ReportBrowserEvidence,
+  ) {
+    return this.actOnElement(
+      session,
+      input,
+      (element) => element.click(),
+      true,
+      report,
+    );
   }
 
   async setChecked(
@@ -416,8 +427,9 @@ export class BrowserService {
     input: ElementTarget,
     action: (element: ElementHandle) => Promise<unknown>,
     checkEnabled = true,
+    reportNavigation?: ReportBrowserEvidence,
   ) {
-    return this.withElement(session, input, async (element, recheck) => {
+    return this.withElement(session, input, async (element, recheck, tab) => {
       if (checkEnabled) {
         const enabled = await Result.fromPromise(element.isEnabled());
         const current = recheck();
@@ -439,15 +451,33 @@ export class BrowserService {
       if (!current.ok) return current;
       if (!connected.ok || !connected.value) return staleRef("ref");
 
+      const before = reportNavigation && tab.page.url();
+      const revision = this.observations.revision(tab.page);
       const result = await Result.fromPromise(action(element));
 
-      return result.ok
-        ? Result.Ok(undefined)
-        : toolFailure(
-            "ACTION_UNCERTAIN",
-            "element action",
-            "Observe the affected tab and verify whether the action took effect before retrying.",
-          );
+      if (!result.ok) {
+        return toolFailure(
+          "ACTION_UNCERTAIN",
+          "element action",
+          "Observe the affected tab and verify whether the action took effect before retrying.",
+        );
+      }
+
+      if (reportNavigation) {
+        const destination = tab.page.url();
+        if (
+          before !== destination &&
+          this.observations.revision(tab.page) > revision
+        ) {
+          reportNavigation({
+            purpose: "navigation",
+            tabId: tab.id,
+            revision: this.observations.revision(tab.page),
+            destination,
+          });
+        }
+      }
+      return Result.Ok(undefined);
     });
   }
 

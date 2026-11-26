@@ -8,6 +8,7 @@ import type {
   BrowserEvidence,
   ObservationState,
 } from "@/services/browser/evidence";
+import { isRecoverySnapshot } from "@/services/browser/evidence";
 import { browserTabId, isBrowserMutation } from "./browserCalls";
 
 type Batch = {
@@ -19,6 +20,7 @@ type BrowserContext = {
   evidence: ReadonlyMap<ToolResultMessage, BrowserEvidence>;
   lookup: (tabId: string) => ObservationState | undefined;
   activeTab?: string;
+  searchRecoveryTab?: string;
 };
 
 const observations = new Set([
@@ -137,7 +139,11 @@ export function projectBatches(
       if (live && live.purpose !== "screenshot") {
         priority = Math.max(
           priority,
-          "tabId" in live && live.tabId === input.activeTab ? 4 : 3,
+          isRecoverySnapshot(live) && live.tabId === input.searchRecoveryTab
+            ? 5
+            : "tabId" in live && live.tabId === input.activeTab
+              ? 4
+              : 3,
         );
       }
 

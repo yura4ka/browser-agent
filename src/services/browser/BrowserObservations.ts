@@ -383,7 +383,7 @@ export function renderObservation(
   generation: "fresh" | "cached",
   scope?: Node,
   search?: ElementSearch,
-): Result<string> {
+): Result<{ content: string; signature: bigint }> {
   const roots = scope ? [scope] : observation.roots;
   const limit = search ? 12 : 110;
   const bytes = search ? 4200 : 7200;
@@ -444,7 +444,7 @@ export function renderObservation(
       "text/role in this observation",
       truncated
         ? "The view is incomplete. Scope to a relevant returned container or refresh and try a narrower area."
-        : "Broaden the search, change scope, or refresh the tab if the page changed.",
+        : "This search does not look behind links. Use the current snapshot to follow a relevant authorized link or change the search; refresh only if the page may have changed.",
     );
   }
 
@@ -452,8 +452,10 @@ export function renderObservation(
     if (node.entry.ref) observation.issued.set(node.entry.ref, node);
   }
 
-  return Result.Ok(
-    [
+  return Result.Ok({
+    // Snapshot IDs, generation, and query arguments do not change the evidence.
+    signature: Bun.hash(JSON.stringify([truncated, entries])),
+    content: [
       JSON.stringify({
         ...header,
         ...(search
@@ -472,5 +474,5 @@ export function renderObservation(
       }),
       ...entries,
     ].join("\n"),
-  );
+  });
 }

@@ -27,6 +27,7 @@ type Input = {
   activeTab?: string;
   checkpoint?: TaskCheckpoint;
   refreshRequired?: boolean;
+  searchRecoveryTab?: string;
 };
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -104,6 +105,12 @@ export class ContextManager {
     if (input.refreshRequired) {
       addNote(
         "An earlier action needs verification. Use a fresh unscoped getAriaSnapshot on the affected tab and verify the outcome before repeating the action.",
+      );
+    }
+
+    if (input.searchRecoveryTab) {
+      addNote(
+        `The search on ${input.searchRecoveryTab} repeated the same evidence. Search is unavailable for this decision. Use the current whole-page snapshot to choose an authorized link that leads toward the requested source, even if its label omits the item name. Backtrack via a visible link if the current page is the wrong source. If the snapshot is missing or stale, take a fresh getAriaSnapshot; if no safe next step is available, report the blocker.`,
       );
     }
 

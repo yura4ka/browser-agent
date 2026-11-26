@@ -170,3 +170,47 @@ test("different targets and new output are allowed, and mutations reset the affe
   );
   expect((await readElement(recovery, args, "Updated packet")).ok).toBe(true);
 });
+
+test.each([
+  ["findElements", "search"],
+  ["getAriaSnapshot", "snapshot"],
+] as const)("%s warns and stops on unchanged page evidence across generations", async (toolName, purpose) => {
+  const tabId = "tab";
+  let revision = 0;
+  const recovery = new TurnToolRecovery(() => ({ revision }));
+  const read = async (args: object = {}, signature = 1n) => {
+    const snapshotId = `snapshot-${++revision}`;
+    return recovery.execute(
+      { toolName, callId: "read", args: { tabId, ...args } },
+      async () => ({
+        ...Result.Ok([{ type: "text", content: snapshotId }] as const),
+        evidence: {
+          purpose,
+          tabId,
+          revision,
+          snapshotId,
+          generation: revision % 2 ? "fresh" : "cached",
+          wholePage: !("scopeRef" in args),
+          documentUrl: "https://example.test/",
+          signature,
+        },
+      }),
+    );
+  };
+
+  expect((await read({ text: "Project Heron" })).ok).toBe(true);
+  expect(
+    await read({ text: "Heron", snapshotId: "snapshot-1", scopeRef: "e2" }),
+  ).toMatchObject({
+    ok: true,
+    value: [
+      { content: "snapshot-2" },
+      { content: expect.stringContaining("NO_PROGRESS:") },
+    ],
+    evidence: { snapshotId: "snapshot-2" },
+  });
+  recovery.startIteration(new Map());
+  expect((await read({}, 2n)).ok).toBe(true); // New evidence is still allowed.
+  expect((await read()).ok).toBe(true);
+  expect(code(await read())).toBe("NO_PROGRESS_LIMIT");
+});

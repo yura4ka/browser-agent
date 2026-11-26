@@ -189,6 +189,57 @@ describe("browser ref contract", () => {
     }
   });
 
+  test("equivalent search results keep their signature across snapshot refreshes", async () => {
+    const { page, tabId } = await fixture(`
+      <main>
+        <p>Choose the division queue that owns Project Heron.</p>
+        <a href="#queue">Coastal Systems: active release queue</a>
+      </main>`);
+    try {
+      const report = (evidence: BrowserEvidence) =>
+        "signature" in evidence && signatures.push(evidence.signature);
+      const signatures: (bigint | undefined)[] = [];
+      const initial = observation(
+        await browser.getAriaSnapshot(first, { tabId }, report),
+      );
+      const exact = observation(
+        await browser.findElements(
+          first,
+          { tabId, text: "Project Heron" },
+          report,
+        ),
+      );
+      const refreshed = observation(
+        await browser.getAriaSnapshot(first, { tabId }, report),
+      );
+      const scoped = observation(
+        await browser.findElements(
+          first,
+          {
+            tabId,
+            snapshotId: refreshed.snapshotId,
+            scopeRef: refreshed.entries.find((entry) => entry.role === "main")
+              ?.ref,
+            text: "Heron",
+          },
+          report,
+        ),
+      );
+      value(await browser.findElements(first, { tabId, role: "link" }, report));
+
+      expect(refreshed.snapshotId).not.toBe(initial.snapshotId);
+      expect(exact.entries.map(({ role }) => role)).toEqual(["paragraph"]);
+      expect(scoped.entries).toEqual(exact.entries);
+      expect(signatures).toHaveLength(5);
+      expect(typeof signatures[0]).toBe("bigint");
+      expect(signatures[2]).toBe(signatures[0]);
+      expect(signatures[3]).toBe(signatures[1]);
+      expect(signatures[4]).not.toBe(signatures[1]);
+    } finally {
+      await page.close();
+    }
+  });
+
   test("scopes duplicate names without refreshing other refs", async () => {
     const { page, tabId } = await fixture(`
       <section aria-label="North"><button onclick="this.textContent='North clicked'">Save [1]</button></section>

@@ -8,7 +8,7 @@ import type {
 import { type CanonicalError, Result } from "@/core/Result";
 import type { AgentSession, AgentTurnStatus } from "@/core/session";
 import type { TaskCheckpoint } from "@/core/taskCheckpoint";
-import { ToolFailure } from "@/core/toolFailure";
+import { ToolFailure, toolFailure } from "@/core/toolFailure";
 import type { ProviderManager } from "@/providers/ProviderManager";
 import type { LLMUsage, SelectedModel } from "@/providers/types";
 import type { BrowserService } from "@/services/browser/BrowserService";
@@ -85,6 +85,7 @@ export class Agent {
           return;
         }
 
+        const searchRecoveryTab = recovery.takeSearchRecovery();
         const projection = this.context.buildContext({
           session: deps.session,
           newMessage: message,
@@ -94,6 +95,7 @@ export class Agent {
           activeTab: checkpoint.activeTab,
           checkpoint: checkpoint.snapshot(),
           refreshRequired: recovery.needsVerification,
+          searchRecoveryTab,
         });
 
         if (!projection.ok) {
@@ -107,13 +109,18 @@ export class Agent {
           selected,
           deps,
           projection.value.messages,
+          searchRecoveryTab !== undefined,
         );
 
         if (
           !assistantResult.ok &&
           assistantResult.error instanceof RequestLimitError
         ) {
-          if (projection.value.messages.length > 2 && !deps.signal?.aborted) {
+          if (
+            !searchRecoveryTab &&
+            projection.value.messages.length > 2 &&
+            !deps.signal?.aborted
+          ) {
             recoverySnapshots = new Map();
             assistantResult = yield* this.streamAssistantMessage(
               selected,
@@ -125,7 +132,11 @@ export class Agent {
             !assistantResult.ok &&
             assistantResult.error instanceof RequestLimitError
           ) {
-            assistantResult = Result.fromCanonical(REQUIRED_REQUEST_LIMIT);
+            assistantResult = Result.fromCanonical(
+              searchRecoveryTab
+                ? "The provider rejected the search recovery context. Stopped rather than retrying without the browser evidence."
+                : REQUIRED_REQUEST_LIMIT,
+            );
           }
         }
 
@@ -165,12 +176,19 @@ export class Agent {
           yield { type: "tool-call", call: toolCall };
           deps.signal?.throwIfAborted();
 
-          const toolResult = await recovery.execute(toolCall, () =>
-            this.tools.execute(
-              { browser: this.browser, session: toolSession },
-              toolCall,
-            ),
-          );
+          const toolResult: ToolResult =
+            searchRecoveryTab && toolCall.toolName === "findElements"
+              ? toolFailure(
+                  "NO_PROGRESS_LIMIT",
+                  "findElements was repeated during recovery",
+                  "Use the current page to choose another authorized step.",
+                )
+              : await recovery.execute(toolCall, () =>
+                  this.tools.execute(
+                    { browser: this.browser, session: toolSession },
+                    toolCall,
+                  ),
+                );
 
           const toolMessage = this.createToolResultMessage(
             toolCall,
@@ -223,6 +241,7 @@ export class Agent {
     selected: SelectedModel,
     deps: AgentDeps,
     messages: CanonicalMessage[],
+    recoveringSearch = false,
   ): AsyncGenerator<
     AgentEvent,
     Result<
@@ -236,7 +255,9 @@ export class Agent {
       {
         modelId: selected.model.id,
         messages,
-        tools: this.tools.getTools(),
+        tools: this.tools
+          .getTools()
+          .filter(({ name }) => !recoveringSearch || name !== "findElements"),
         sessionId: deps.session.id,
       },
       { config: deps.config, registrationKey: selected.registrationKey },

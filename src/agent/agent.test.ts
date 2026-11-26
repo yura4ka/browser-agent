@@ -522,6 +522,157 @@ function value<T>(result: Result<T>): T {
   return result.value;
 }
 
+test("search recovery restores the workspace snapshot and can complete a lookup through links", async () => {
+  const pages: Record<string, string> = {
+    "/": `<main><p>The code is in the active release packet, not the archive.</p>
+      <a href="/workspace">Operations workspace</a><a href="/archive">Archive index</a></main>`,
+    "/workspace": `<main><p>Choose the division queue that owns Project Heron.</p>
+      <a href="/packet">Coastal Systems: active release queue</a></main>`,
+    "/packet":
+      "<main><h1>Active release packet: Project Heron</h1><p>Release code: HRN-042</p></main>",
+  };
+  const visits: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      const page = pages[path];
+      if (page) visits.push(path);
+      return new Response(page ?? "", {
+        status: page ? 200 : 404,
+        headers: { "Content-Type": "text/html" },
+      });
+    },
+  });
+  const { PLAYWRIGHT_CHROMIUM_EXECUTABLE } = process.env;
+  const runtime = new BrowserRuntime({
+    headless: true,
+    executablePath:
+      PLAYWRIGHT_CHROMIUM_EXECUTABLE || Bun.which("chromium") || undefined,
+  });
+  const browser = new BrowserService(runtime);
+  const url = server.url.href;
+  const localConfig = {
+    ...config,
+    preferences: {
+      ...config.preferences,
+      allowedUrls: Object.keys(pages).map((path) => new URL(path, url).href),
+    },
+  };
+  const goal =
+    "Find the release code for Project Heron. Reply with only the code.";
+  const step = (
+    toolName: string,
+    callId: string,
+    args: Record<string, string>,
+  ): LLMStreamEvent[] => [
+    {
+      type: "message-complete",
+      message: assistantMessage("", [{ toolName, callId, args }]),
+    },
+  ];
+  const click = (request: ChatRequest, callId: string, label: string) => {
+    for (const message of request.messages) {
+      if (message.role !== "tool" || message.toolName !== "getAriaSnapshot")
+        continue;
+      const part = message.content[0];
+      if (part?.type !== "text" || !part.text.includes(label)) continue;
+      const [header, ...lines] = part.text
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const link = lines.find(
+        (line) => line.role === "link" && line.name === label,
+      );
+      if (link)
+        return step("click", callId, {
+          tabId: header.tabId,
+          snapshotId: header.snapshotId,
+          ref: link.ref,
+        });
+    }
+    throw new Error(`The current snapshot did not include ${label}`);
+  };
+
+  try {
+    for (const repeatDuringRecovery of [false, true]) {
+      visits.length = 0;
+      const session = createSession({ id: crypto.randomUUID() });
+      const tabId = value(
+        await browser.createTab(
+          { sessionId: session.id, config: localConfig },
+          url,
+        ),
+      );
+      const search = (id: string) =>
+        step("findElements", id, { tabId, text: "Project Heron" });
+      const { providers, requests } = await createProviderManager([
+        step("getAriaSnapshot", "entry", { tabId }),
+        (request) => click(request, "workspace", "Operations workspace"),
+        step("getAriaSnapshot", "workspace-view", { tabId }),
+        search("search-1"),
+        search("search-2"),
+        (request) => {
+          expect(request.tools?.map(({ name }) => name)).not.toContain(
+            "findElements",
+          );
+          expect(request.tools?.map(({ name }) => name)).toContain(
+            "getAriaSnapshot",
+          );
+          expect(JSON.stringify(request.messages)).toContain(goal);
+          expect(JSON.stringify(request.messages)).toContain(
+            "Search is unavailable for this decision.",
+          );
+          return repeatDuringRecovery
+            ? search("blocked-search")
+            : click(request, "packet", "Coastal Systems: active release queue");
+        },
+        step("getAriaSnapshot", "packet-view", { tabId }),
+        (request) => {
+          expect(JSON.stringify(request.messages)).toContain(
+            "Release code: HRN-042",
+          );
+          return [
+            { type: "message-complete", message: assistantMessage("HRN-042") },
+          ];
+        },
+      ]);
+      const events = await collectEvents(
+        new Agent(
+          providers,
+          createBrowserToolManager(),
+          new ContextManager({ optionalTextBytes: 2200 }),
+          browser,
+        ).runTurn({ session, config: localConfig }, userMessage(goal)),
+      );
+      const turn = session.turns[0];
+      if (repeatDuringRecovery) {
+        expect(turn.error).toContain(
+          "findElements was repeated during recovery",
+        );
+        expect(turn.status).toBe("failed");
+        expect(visits).toEqual(["/", "/workspace"]);
+        continue;
+      }
+      expect(requests[6]?.tools?.map(({ name }) => name)).toContain(
+        "findElements",
+      );
+      expect(events.at(-1)).toEqual({ type: "done" });
+      expect(turn.messages.at(-1)).toEqual(assistantMessage("HRN-042"));
+      expect(turn.checkpoint?.pending).toEqual([]);
+      expect(turn.checkpoint?.facts.map(({ action }) => action)).toEqual([
+        "click",
+        "click",
+      ]);
+      expect(visits).toEqual(["/", "/workspace", "/packet"]);
+    }
+  } finally {
+    const context = await runtime.ensureContext();
+    if (context.ok) await context.value.browser()?.close();
+    server.stop(true);
+  }
+}, 15_000);
+
 test("retries a provider request limit without optional history or recovery permission", async () => {
   const tabId = "tab-aaaaa";
   let revision = 0;
