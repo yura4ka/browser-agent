@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentEvent } from "@/agent/types";
 import { Result } from "@/core/Result";
+import { BrowserRuntime } from "@/services/browser/BrowserRuntime";
 import { selectBenchmarkCase } from "../scenarios/manifest";
 import { RunSummarySchema, ScoreOutputSchema } from "../schemas";
 import { runBenchmark } from "./runBenchmark";
@@ -41,9 +42,25 @@ afterEach(async () => {
 });
 
 describe("runBenchmark", () => {
-  test("writes completed artifacts with an injected app", async () => {
+  test.each([
+    "completed",
+    "failed",
+    "timeout",
+  ] as const)("writes %s artifacts before closing the browser", async (status) => {
     const outputDir = await createTempDir();
     const finalAnswer = getExpectedAnswer();
+    const browserRuntime = new BrowserRuntime();
+    let summaryWasWritten = false;
+    const close = spyOn(browserRuntime, "close").mockImplementation(
+      async () => {
+        const [runDir] = await readdir(outputDir);
+        if (runDir) {
+          summaryWasWritten = await Bun.file(
+            join(outputDir, runDir, "summary.json"),
+          ).exists();
+        }
+      },
+    );
     const result = await runBenchmark(
       [
         "--provider",
@@ -60,12 +77,28 @@ describe("runBenchmark", () => {
         "0",
         "--output-dir",
         outputDir,
+        "--timeout-ms",
+        status === "timeout" ? "100" : "120000",
       ],
       {
+        browserRuntime,
         createApp: () => ({
-          init: async () => undefined,
+          init: async () => {
+            if (status === "failed") throw new Error("app init failed");
+          },
           selectModel: () => Result.Ok(undefined),
-          chat: async function* (): AsyncGenerator<AgentEvent> {
+          chat: async function* (_prompt, signal): AsyncGenerator<AgentEvent> {
+            if (status === "timeout") {
+              if (signal && !signal.aborted) {
+                await new Promise<void>((resolve) => {
+                  signal.addEventListener("abort", () => resolve(), {
+                    once: true,
+                  });
+                });
+              }
+              yield { type: "error", error: "Aborted" };
+              return;
+            }
             yield { type: "assistant-text", text: finalAnswer };
             yield { type: "done" };
           },
@@ -73,7 +106,9 @@ describe("runBenchmark", () => {
       },
     );
 
-    expect(result.status).toBe("completed");
+    expect(result.status).toBe(status);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(summaryWasWritten).toBe(true);
 
     const score = ScoreOutputSchema.parse(
       JSON.parse(await readFile(join(result.runDir, "score.json"), "utf-8")),
@@ -83,10 +118,16 @@ describe("runBenchmark", () => {
     );
     const events = await readFile(join(result.runDir, "events.jsonl"), "utf-8");
 
-    expect(score.passed).toBe(true);
-    expect(summary.status).toBe("completed");
-    expect(summary.score?.passed).toBe(true);
-    expect(events).toContain('"type":"assistant-text"');
-    expect(events).toContain('"type":"done"');
+    expect(result.score).toEqual(score);
+    expect(score.passed).toBe(status === "completed");
+    expect(summary.status).toBe(status);
+    expect(summary.score).toEqual(score);
+    if (status === "completed") {
+      expect(score.finalAnswer).toBe(finalAnswer);
+      expect(events).toContain('"type":"assistant-text"');
+      expect(events).toContain('"type":"done"');
+    } else {
+      expect(score.finalAnswer).toBeUndefined();
+    }
   });
 });

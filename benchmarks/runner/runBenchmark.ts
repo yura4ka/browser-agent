@@ -4,6 +4,8 @@ import type { AgentEvent } from "@/agent/types";
 import { AppController } from "@/app/AppController";
 import { Result } from "@/core/Result";
 import type { AgentSession } from "@/core/session";
+import { BrowserRuntime } from "@/services/browser/BrowserRuntime";
+import { BrowserService } from "@/services/browser/BrowserService";
 import { JsonSessionStore } from "@/storage/JsonSessionStore";
 import {
   formatMissingArgsError,
@@ -12,11 +14,15 @@ import {
   readOption,
 } from "../cli";
 import { selectBenchmarkCase } from "../scenarios/manifest";
-import { RunnerConfigSchema, RunSummarySchema } from "../schemas";
+import {
+  RunnerConfigSchema,
+  RunSummarySchema,
+  type ScoreOutput,
+} from "../schemas";
 import { startBenchmarkServer } from "../server/serveBenchmark";
 import { BenchmarkConfigService } from "./BenchmarkConfigService";
 import { extractFinalAssistantText, summarizeMetrics } from "./metrics";
-import { type RunStatus, scoreBenchmarkCase } from "./scoring";
+import { scoreBenchmarkCase } from "./scoring";
 
 type ParsedCli = {
   providerId: string;
@@ -34,6 +40,7 @@ type ParsedCli = {
 type BenchmarkApp = Pick<AppController, "chat" | "init" | "selectModel">;
 
 export type RunBenchmarkDeps = {
+  browserRuntime?: BrowserRuntime;
   createApp?: (options: {
     entryUrl: string;
     sessionStore: JsonSessionStore;
@@ -42,7 +49,11 @@ export type RunBenchmarkDeps = {
 
 export type RunBenchmarkResult = {
   runDir: string;
-  status: RunStatus;
+  status: ScoreOutput["status"];
+  score: ScoreOutput;
+  elapsedMs: number;
+  error?: string;
+  cleanupError?: string;
 };
 
 function parseCli(args: string[]): ParsedCli {
@@ -177,26 +188,30 @@ export async function runBenchmark(
   const scorePath = join(runDir, "score.json");
   const summaryPath = join(runDir, "summary.json");
   const startedAt = new Date();
-  let status: RunStatus = "failed";
+  let status: RunBenchmarkResult["status"] = "failed";
+  let error: string | undefined;
+  let cleanupError: string | undefined;
   let sequence = 0;
   const events: AgentEvent[] = [];
   const eventLogLines: string[] = [];
   const sessionStore = new JsonSessionStore(sessionsDir);
+  const browserRuntime = deps.browserRuntime ?? new BrowserRuntime();
   let handle: ReturnType<typeof startBenchmarkServer> | null = null;
   const abortController = new AbortController();
-  const timeout = setTimeout(() => abortController.abort(), config.timeoutMs);
 
   await mkdir(sessionsDir, { recursive: true });
 
+  const timeout = setTimeout(() => abortController.abort(), config.timeoutMs);
   try {
     handle = startBenchmarkServer({ benchmarkCase, port: config.port });
-    await fetch(handle.entryUrl);
+    await fetch(handle.entryUrl, { signal: abortController.signal });
 
     const app = deps.createApp
       ? deps.createApp({ entryUrl: handle.entryUrl, sessionStore })
       : new AppController({
           config: new BenchmarkConfigService(handle.entryUrl),
           sessions: sessionStore,
+          browser: new BrowserService(browserRuntime),
         });
     await app.init();
 
@@ -225,6 +240,7 @@ export async function runBenchmark(
 
       if (event.type === "error") {
         status = abortController.signal.aborted ? "timeout" : "failed";
+        error = event.error;
       }
 
       if (event.type === "done") {
@@ -235,22 +251,30 @@ export async function runBenchmark(
     if (abortController.signal.aborted && status !== "completed") {
       status = "timeout";
     }
+  } catch (cause) {
+    status = abortController.signal.aborted ? "timeout" : "failed";
+    error = cause instanceof Error ? cause.message : String(cause);
   } finally {
     clearTimeout(timeout);
+  }
+
+  const score = scoreBenchmarkCase({
+    runId,
+    status,
+    benchmarkCase,
+    finalAnswer: extractFinalAssistantText(events),
+    interactions: handle?.capture.list() ?? [],
+  });
+  const finishedAt = new Date();
+  const elapsedMs = finishedAt.getTime() - startedAt.getTime();
+
+  try {
     handle?.stop();
     await Bun.write(eventsPath, eventLogLines.join(""));
 
     const sessions = await loadSessions(sessionStore);
-    const score = scoreBenchmarkCase({
-      runId,
-      status,
-      benchmarkCase,
-      finalAnswer: extractFinalAssistantText(events),
-      interactions: handle?.capture.list() ?? [],
-    });
     await Bun.write(scorePath, `${JSON.stringify(score, null, 2)}\n`);
 
-    const finishedAt = new Date();
     const summary = RunSummarySchema.parse({
       runId,
       caseId: benchmarkCase.id,
@@ -259,15 +283,21 @@ export async function runBenchmark(
       status,
       startedAt: startedAt.toISOString(),
       finishedAt: finishedAt.toISOString(),
-      elapsedMs: finishedAt.getTime() - startedAt.getTime(),
+      elapsedMs,
       score,
       metrics: summarizeMetrics(events, sessions),
     });
 
     await Bun.write(summaryPath, `${JSON.stringify(summary, null, 2)}\n`);
+  } finally {
+    try {
+      await browserRuntime.close();
+    } catch (cause) {
+      cleanupError = cause instanceof Error ? cause.message : String(cause);
+    }
   }
 
-  return { runDir, status };
+  return { runDir, status, score, elapsedMs, error, cleanupError };
 }
 
 async function loadSessions(
@@ -290,8 +320,17 @@ async function loadSessions(
 if (import.meta.main) {
   try {
     const result = await runBenchmark(Bun.argv.slice(2));
-    console.log(`Benchmark run ${result.status}: ${result.runDir}`);
-    if (result.status !== "completed") {
+    const { score, elapsedMs, error, cleanupError } = result;
+    console.log(
+      `Benchmark run ${result.status}: ${score.passed ? "PASS" : "FAIL"} (${score.totalScore}/${score.maxScore}, ${elapsedMs} ms)`,
+    );
+    console.log(
+      `Final answer: ${score.finalAnswer === undefined ? "(none)" : JSON.stringify(score.finalAnswer)}`,
+    );
+    console.log(`Artifacts: ${result.runDir}`);
+    if (error) console.error(error);
+    if (cleanupError) console.error(`Browser cleanup failed: ${cleanupError}`);
+    if (result.status !== "completed" || cleanupError) {
       process.exitCode = 1;
     }
   } catch (error) {

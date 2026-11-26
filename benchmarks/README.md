@@ -74,7 +74,18 @@ The runner injects a benchmark-only config where `allowedUrls` contains exactly 
 
 ## Repetitions And Aggregation
 
-`bench:run` intentionally executes exactly one run. To run repetitions or matrices, invoke it repeatedly from a shell script or external orchestration and vary `--site`, `--difficulty`, `--seed`, model, or provider per command.
+`bench:run` intentionally executes exactly one run. To run the bundled OpenRouter matrix, use:
+
+```sh
+bun run bench:matrix --dry-run
+bun run bench:matrix
+```
+
+The matrix runs `mistralai/ministral-8b-2512`, `google/gemma-4-31b-it`, and `qwen/qwen3.6-flash` against every site and difficulty for seeds `0`, `1`, and `2`. It permanently skips the already completed `mistralai/ministral-8b-2512` / `information-retrieval` / `easy` / seed `0` case, leaving 134 runs. It does not automatically skip other runs from earlier invocations.
+
+Runs are sequential, with a fresh local port and browser per run. The runner closes the browser after recording results and prints the status, score, final answer (if present), elapsed time, and artifact directory. Each run gets a two-minute agent timeout and a 150-second subprocess watchdog. The matrix continues after runner errors and exits nonzero if any occurred; an incorrect answer is a scored result, not a runner error.
+
+For other matrices, invoke `bench:run` repeatedly and vary `--site`, `--difficulty`, `--seed`, model, or provider per command.
 
 Aggregate existing run directories with:
 
