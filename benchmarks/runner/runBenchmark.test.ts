@@ -99,7 +99,22 @@ describe("runBenchmark", () => {
               yield { type: "error", error: "Aborted" };
               return;
             }
-            yield { type: "assistant-text", text: finalAnswer };
+            yield { type: "assistant-text", text: "\n</think>\n\n" };
+            yield {
+              type: "tool-call",
+              call: { callId: "1", toolName: "browser_navigate", args: {} },
+            };
+            yield { type: "assistant-text", text: "Reading the page." };
+            yield {
+              type: "tool-call",
+              call: {
+                callId: "2",
+                toolName: "browser_get_aria_snapshot",
+                args: {},
+              },
+            };
+            yield { type: "assistant-text", text: finalAnswer.slice(0, 5) };
+            yield { type: "assistant-text", text: finalAnswer.slice(5) };
             yield { type: "done" };
           },
         }),
@@ -125,6 +140,7 @@ describe("runBenchmark", () => {
     if (status === "completed") {
       expect(score.finalAnswer).toBe(finalAnswer);
       expect(events).toContain('"type":"assistant-text"');
+      expect(events).toContain("</think>");
       expect(events).toContain('"type":"done"');
     } else {
       expect(score.finalAnswer).toBeUndefined();

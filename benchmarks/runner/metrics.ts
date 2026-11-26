@@ -4,13 +4,14 @@ import type { AgentSession } from "@/core/session";
 export function extractFinalAssistantText(
   events: AgentEvent[],
 ): string | undefined {
-  const text = events
-    .filter((event) => event.type === "assistant-text")
-    .map((event) => event.text)
-    .join("")
-    .trim();
+  const chunks: string[] = [];
+  for (const event of events) {
+    // Tool calls are emitted after the assistant text for that turn.
+    if (event.type === "tool-call") chunks.length = 0;
+    if (event.type === "assistant-text") chunks.push(event.text);
+  }
 
-  return text.length > 0 ? text : undefined;
+  return chunks.join("").trim() || undefined;
 }
 
 export function summarizeMetrics(

@@ -28,6 +28,19 @@ describe("benchmark scoring", () => {
     ).toBe("HERON-042");
   });
 
+  test("does not use tool-turn text when there is no final answer", () => {
+    expect(
+      extractFinalAssistantText([
+        { type: "assistant-text", text: "Looking up the code." },
+        {
+          type: "tool-call",
+          call: { callId: "1", toolName: "browser_navigate", args: {} },
+        },
+        { type: "error", error: "Aborted" },
+      ]),
+    ).toBeUndefined();
+  });
+
   test("scores exact, contains-all, regex, and composite checks", () => {
     const benchmarkCase: BenchmarkCase = {
       ...baseCase,
