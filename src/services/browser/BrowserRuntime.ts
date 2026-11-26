@@ -1,3 +1,4 @@
+import { PlaywrightBlocker } from "@ghostery/adblocker-playwright";
 import {
   type BrowserContext,
   chromium,
@@ -11,6 +12,7 @@ import { toolFailure } from "@/core/toolFailure";
 export class BrowserRuntime {
   private context: Promise<Result<BrowserContext>> | undefined;
   private browserContext: BrowserContext | undefined;
+  private blocker: Promise<PlaywrightBlocker> | undefined;
 
   constructor(
     private readonly launchOptions: LaunchOptions = { headless: false },
@@ -19,6 +21,19 @@ export class BrowserRuntime {
   ensureContext(): Promise<Result<BrowserContext>> {
     this.context ??= this.launch();
     return this.context;
+  }
+
+  private getBlocker(): Promise<PlaywrightBlocker> {
+    if (this.blocker) return this.blocker;
+
+    this.blocker = PlaywrightBlocker.fromPrebuiltAdsOnly(fetch).catch(
+      (error) => {
+        this.blocker = undefined;
+        throw error;
+      },
+    );
+
+    return this.blocker;
   }
 
   private async launch(): Promise<Result<BrowserContext>> {
@@ -61,7 +76,20 @@ export class BrowserRuntime {
   async createPage(): Promise<Result<Page>> {
     const context = await this.ensureContext();
     if (!context.ok) return context;
-    const result = await Result.fromPromise(context.value.newPage());
+
+    const result = await Result.fromPromise(
+      (async () => {
+        const page = await context.value.newPage();
+        try {
+          const blocker = await this.getBlocker();
+          await blocker.enableBlockingInPage(page);
+        } catch {
+          // Ad blocking is optional; keep the tab usable if setup fails.
+        }
+        return page;
+      })(),
+    );
+
     return result.ok
       ? result
       : toolFailure(
