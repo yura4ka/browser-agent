@@ -5,7 +5,7 @@ import { screenshotOptionsSchema } from "./schemas";
 export const screenshotTool = createTool({
   name: "screenshot",
   description:
-    "Take a screenshot of a tab or a current element ref. Use only when visual evidence is necessary.",
+    "Take a viewport screenshot with tabId alone when the visual layout is unclear from the accessibility snapshot (for example, an overlay or unlabeled control). Screenshots do not issue element refs. You can also capture an element with its current snapshotId and ref.",
   argsSchema: screenshotOptionsSchema,
   execute: async (context, args) => {
     const screenshotResult = await context.browser.screenshot(
@@ -18,7 +18,7 @@ export const screenshotTool = createTool({
     return Result.Ok([
       {
         type: "text",
-        content: "Took screenshot (will be omitted in the old turns)",
+        content: "Screenshot captured. Use a current element ref to act.",
       },
       {
         type: "image",

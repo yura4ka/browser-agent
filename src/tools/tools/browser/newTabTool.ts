@@ -4,8 +4,9 @@ import { createTool } from "../createTool";
 
 export const newTabTool = createTool({
   name: "newTab",
-  description: "Open a new tab.",
-  argsSchema: z.object({ url: z.url() }),
+  description:
+    "Open a new tab and navigate it to the requested allowed URL. Observe the returned tab rather than navigating to the URL again.",
+  argsSchema: z.strictObject({ url: z.url() }),
   execute: async (context, args) => {
     const result = await context.browser.createTab(
       context.session,
@@ -15,7 +16,7 @@ export const newTabTool = createTool({
     if (Result.isErr(result)) return result;
     return Result.Ok({
       type: "text",
-      content: `Create a new tab with id: ${result.value}`,
+      content: `Opened tab ${result.value} and navigated to the requested URL. Next: getAriaSnapshot(${JSON.stringify({ tabId: result.value })}) to verify the destination and page content.`,
     });
   },
 });

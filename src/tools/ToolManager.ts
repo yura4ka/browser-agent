@@ -35,21 +35,45 @@ export class ToolManager {
       return argsResult;
     }
 
-    const parsedArgs = tool.argsSchema.safeParse(argsResult.value);
+    const parsedArgs = tool.argsSchema.safeParse(argsResult.value, {
+      reportInput: true,
+    });
     if (!parsedArgs.success) {
-      const path = parsedArgs.error.issues[0]?.path ?? [];
-      const fields = path
-        .filter(
-          (part): part is string =>
-            typeof part === "string" && /^[a-zA-Z]\w{0,30}$/.test(part),
-        )
-        .join("/");
-
-      return toolFailure(
-        "INVALID_ARGS",
-        fields || "arguments",
-        "Match the tool schema and remove unsupported fields.",
-      );
+      const missing: string[] = [];
+      const corrections = new Set<string>();
+      for (const issue of parsedArgs.error.issues) {
+        const field = issue.path
+          .filter(
+            (part): part is string | number =>
+              typeof part === "number" ||
+              (typeof part === "string" && /^[a-zA-Z]\w{0,30}$/.test(part)),
+          )
+          .join(".");
+        if (
+          issue.code === "invalid_type" &&
+          issue.input === undefined &&
+          field
+        ) {
+          missing.push(field);
+        } else if (issue.code === "unrecognized_keys") {
+          corrections.add(
+            field
+              ? `Remove unsupported fields under ${field}.`
+              : "Remove unsupported fields from the arguments.",
+          );
+        } else if (issue.code === "custom") {
+          corrections.add(issue.message);
+        } else {
+          corrections.add(
+            field
+              ? `Use a valid value for ${field} as defined by the tool schema.`
+              : "Pass an arguments object matching the tool schema.",
+          );
+        }
+      }
+      if (missing.length)
+        corrections.add(`Provide the required fields: ${missing.join(", ")}.`);
+      return toolFailure("INVALID_ARGS", tool.name, [...corrections].join(" "));
     }
 
     try {

@@ -89,6 +89,10 @@ test("an uncertain mutation needs a fresh observation and a new model iteration 
   expect(code(await click("tab"))).toBe("VERIFY_REQUIRED");
   recovery.startIteration(new Map());
   expect(code(await click("tab"))).toBe("VERIFY_REQUIRED");
+  snapshotId = "invalidated";
+  recovery.startIteration(new Map([["tab", "refreshed"]]));
+  expect(code(await click("tab"))).toBe("VERIFY_REQUIRED");
+  await observe(true);
   recovery.startIteration(new Map([["tab", snapshotId]]));
   expect(code(await click("tab"))).toBe("ACTION_UNCERTAIN");
   expect(attempts).toBe(3);

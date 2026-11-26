@@ -9,7 +9,9 @@ export const elementTargetArgsSchema = tabIdArgsSchema.extend({
 });
 
 const scopeArgsSchema = tabIdArgsSchema.extend({
-  snapshotId: id.optional().describe("Current snapshot ID for the tab."),
+  snapshotId: id
+    .optional()
+    .describe("ID of the current snapshot for this tab."),
   scopeRef: id
     .optional()
     .describe("A returned container ref; requires snapshotId."),
@@ -18,6 +20,8 @@ const scopeArgsSchema = tabIdArgsSchema.extend({
 export const observationArgsSchema = scopeArgsSchema
   .refine(({ scopeRef, snapshotId }) => !!scopeRef === !!snapshotId, {
     path: ["scopeRef", "snapshotId"],
+    message:
+      "Provide tabId alone for a fresh whole-page snapshot, or provide both snapshotId and scopeRef for a scoped view.",
   })
   .meta({
     dependentRequired: { scopeRef: ["snapshotId"], snapshotId: ["scopeRef"] },
@@ -28,9 +32,13 @@ export const findElementsArgsSchema = scopeArgsSchema
     text: z.string().trim().min(1).max(200).optional(),
     role: ariaRoleSchema.or(z.literal("iframe")).optional(),
   })
-  .refine(({ text, role }) => !!text || !!role, { path: ["text", "role"] })
+  .refine(({ text, role }) => !!text || !!role, {
+    path: ["text", "role"],
+    message: "Provide literal text, an ARIA role, or both.",
+  })
   .refine(({ scopeRef, snapshotId }) => !scopeRef || !!snapshotId, {
     path: ["snapshotId"],
+    message: "Provide the current snapshotId when using scopeRef.",
   })
   .meta({
     anyOf: [{ required: ["text"] }, { required: ["role"] }],
