@@ -53,6 +53,25 @@ type Observation = {
   issued: Map<string, Node>;
 };
 
+export function observationHeading(
+  observation: Observation,
+): string | undefined {
+  if (!observation.wholePage) return;
+  for (const { node } of walk(observation.roots, storedDepthLimit, false)) {
+    const {
+      role,
+      name,
+      state: { level },
+    } = node.entry;
+    if (role === "heading" && level === 1 && name?.trim())
+      return name.trim().slice(0, 80);
+  }
+}
+
+export function normalizedSearchText(text?: string) {
+  return text?.trim().replace(/\s+/g, " ").toLowerCase() || undefined;
+}
+
 type PageState = {
   queue: Promise<void>;
   revision: number;
@@ -388,7 +407,7 @@ export function renderObservation(
   const limit = search ? 12 : 110;
   const bytes = search ? 4200 : 7200;
   const maxDepth = search ? storedDepthLimit : 6;
-  const query = search?.text?.trim().replace(/\s+/g, " ").toLowerCase();
+  const query = normalizedSearchText(search?.text);
   const header = {
     tabId,
     snapshotId: observation.id,

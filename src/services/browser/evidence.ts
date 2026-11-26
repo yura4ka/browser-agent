@@ -14,9 +14,19 @@ export type BrowserEvidence =
       wholePage: boolean;
       documentUrl: string;
       signature?: bigint;
+      heading?: string;
+    })
+  | (EvidenceOrigin & {
+      purpose: "search-miss";
+      snapshotId: string;
+      queryKey: string;
     })
   | (EvidenceOrigin & { purpose: "element" | "screenshot" })
-  | (EvidenceOrigin & { purpose: "navigation"; destination: string });
+  | (EvidenceOrigin & {
+      purpose: "navigation";
+      destination: string;
+      link?: { sourceHeading: string; label: string };
+    });
 
 export type ReportBrowserEvidence = (evidence: BrowserEvidence) => void;
 

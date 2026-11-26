@@ -35,6 +35,48 @@ test("permits one identical retry on unchanged evidence and treats JSON key orde
   expect(attempts).toBe(3);
 });
 
+test("counts search misses by resolved observation and query, not raw snapshot arguments", async () => {
+  let revision = 1;
+  let snapshotId = "first";
+  const tabId = "tab";
+  const recovery = new TurnToolRecovery(() => ({ revision, snapshotId }));
+  const miss = (queryKey: string, explicitSnapshot = false) =>
+    recovery.execute(
+      {
+        toolName: "findElements",
+        callId: "miss",
+        args: {
+          tabId,
+          ...(explicitSnapshot ? { snapshotId } : {}),
+          text: queryKey,
+        },
+      },
+      async () => ({
+        ...toolFailure("NO_MATCH", "observation", "Follow a link."),
+        evidence: {
+          purpose: "search-miss",
+          tabId,
+          snapshotId,
+          revision,
+          queryKey,
+        },
+      }),
+    );
+
+  expect(code(await miss("heron", true))).toBe("NO_MATCH");
+  expect(code(await miss("heron"))).toBe("NO_PROGRESS");
+  expect(recovery.takeReadRecovery()).toEqual({
+    tabId,
+    toolName: "findElements",
+  });
+  expect(code(await miss("heron|link"))).toBe("NO_MATCH");
+  expect(recovery.takeReadRecovery()).toBeUndefined();
+  revision++;
+  snapshotId = "second";
+  expect(code(await miss("heron"))).toBe("NO_MATCH");
+  expect(recovery.takeReadRecovery()).toBeUndefined();
+});
+
 test("an uncertain mutation needs a fresh observation and a new model iteration before another action", async () => {
   let snapshotId = "previous";
   let revision = 1;

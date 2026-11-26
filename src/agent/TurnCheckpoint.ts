@@ -31,15 +31,22 @@ export class TurnCheckpoint {
   activeTab?: string;
   private readonly facts: TaskCheckpoint["facts"];
   private readonly pending: TaskCheckpoint["pending"];
+  private readonly linkVisits: NonNullable<TaskCheckpoint["linkVisits"]>;
   private readonly destinations = new Map<
     string,
-    { url: string; revision: number; pending: Pending }
+    {
+      url: string;
+      revision: number;
+      pending: Pending;
+      link?: { sourceHeading: string; label: string };
+    }
   >();
 
   constructor(previous?: TaskCheckpoint) {
     this.activeTab = previous?.activeTab;
     this.facts = [...(previous?.facts ?? [])];
     this.pending = [...(previous?.pending ?? [])];
+    this.linkVisits = [...(previous?.linkVisits ?? [])];
   }
 
   record(call: ToolCall, result: ToolResult): void {
@@ -62,6 +69,15 @@ export class TurnCheckpoint {
       if (
         destination &&
         evidence.revision > destination.revision &&
+        evidence.documentUrl !== destination.url
+      ) {
+        // A later visit to the expected URL cannot verify this link if the first
+        // whole-page observation of its outcome was somewhere else.
+        destination.link = undefined;
+      }
+      if (
+        destination &&
+        evidence.revision > destination.revision &&
         evidence.documentUrl === destination.url
       ) {
         this.destinations.delete(tabId);
@@ -81,6 +97,23 @@ export class TurnCheckpoint {
           observedBy: "getAriaSnapshot",
         });
         if (this.facts.length > 8) this.facts.shift();
+        if (destination.link && evidence.heading) {
+          const visit = {
+            tabId,
+            ...destination.link,
+            destinationHeading: evidence.heading,
+          };
+          const duplicate = this.linkVisits.findIndex(
+            (entry) =>
+              entry.tabId === tabId &&
+              entry.sourceHeading === visit.sourceHeading &&
+              entry.label === visit.label &&
+              entry.destinationHeading === visit.destinationHeading,
+          );
+          if (duplicate !== -1) this.linkVisits.splice(duplicate, 1);
+          this.linkVisits.push(visit);
+          if (this.linkVisits.length > 3) this.linkVisits.shift();
+        }
       }
       return;
     }
@@ -108,6 +141,7 @@ export class TurnCheckpoint {
         url: navigation.destination,
         revision: navigation.revision,
         pending,
+        link: action === "click" ? navigation.link : undefined,
       });
     }
     this.pending.push(pending);
@@ -116,10 +150,18 @@ export class TurnCheckpoint {
 
   snapshot(): TaskCheckpoint | undefined {
     if (!this.activeTab && !this.pending.length && !this.facts.length) return;
-    return taskCheckpointSchema.safeParse({
+    const checkpoint = {
       activeTab: this.activeTab,
       facts: this.facts,
       pending: this.pending,
-    }).data;
+    };
+    for (let i = 0; i < this.linkVisits.length; i++) {
+      const parsed = taskCheckpointSchema.safeParse({
+        ...checkpoint,
+        linkVisits: this.linkVisits.slice(i),
+      });
+      if (parsed.success) return parsed.data;
+    }
+    return taskCheckpointSchema.safeParse(checkpoint).data;
   }
 }

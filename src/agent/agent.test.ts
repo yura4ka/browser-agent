@@ -453,15 +453,24 @@ test.each([
   true,
 ])("gives the model a chance to change strategy after repeated reads (recover: %s)", async (recover) => {
   const session = createSession();
-  const readStep = (i: number, ref = "e1"): LLMStreamEvent[] => [
+  const tabId = "tab-aaaaa";
+  const readStep = (i: number): LLMStreamEvent[] => [
     {
       type: "message-complete",
       message: assistantMessage("", [
         {
           toolName: "getTextContent",
           callId: `read-${i}`,
-          args: { tabId: "tab", snapshotId: "snapshot", ref },
+          args: { tabId, snapshotId: "snapshot", ref: "e1" },
         },
+      ]),
+    },
+  ];
+  const freshView: LLMStreamEvent[] = [
+    {
+      type: "message-complete",
+      message: assistantMessage("", [
+        { toolName: "getAriaSnapshot", callId: "fresh", args: { tabId } },
       ]),
     },
   ];
@@ -470,28 +479,52 @@ test.each([
     readStep(2),
     readStep(3),
     (request) => {
-      expect(JSON.stringify(request.messages)).toContain(
-        "Reading a link returns only its label.",
+      expect(request.tools?.map(({ name }) => name)).not.toContain(
+        "getTextContent",
       );
-      return readStep(4, recover ? "e2" : "e1");
+      return recover ? freshView : readStep(4);
     },
-    recover
-      ? [{ type: "message-complete", message: assistantMessage("Done") }]
-      : readStep(5),
+    (request) => {
+      expect(request.tools?.map(({ name }) => name)).not.toContain(
+        "getTextContent",
+      );
+      expect(JSON.stringify(request.messages)).toContain("Release code: TEST");
+      return [{ type: "message-complete", message: assistantMessage("TEST") }];
+    },
   ]);
-  const tools = new ToolManager().addTool(
-    createTool({
-      name: "getTextContent",
-      description: "Read visible text.",
-      argsSchema: z.object({
-        tabId: z.string(),
-        snapshotId: z.string(),
-        ref: z.string(),
+  const tools = new ToolManager()
+    .addTool(
+      createTool({
+        name: "getTextContent",
+        description: "Read visible text.",
+        argsSchema: z.object({
+          tabId: z.string(),
+          snapshotId: z.string(),
+          ref: z.string(),
+        }),
+        execute: async () =>
+          Result.Ok({ type: "text", content: "Active packet" }),
       }),
-      execute: async () =>
-        Result.Ok({ type: "text", content: "Active packet" }),
-    }),
-  );
+    )
+    .addTool(
+      createTool({
+        name: "getAriaSnapshot",
+        description: "Observe the page.",
+        argsSchema: z.object({ tabId: z.string() }),
+        execute: async (context) => {
+          context.reportBrowserEvidence?.({
+            purpose: "snapshot",
+            tabId,
+            revision: 1,
+            snapshotId: "snapshot",
+            generation: "fresh",
+            wholePage: true,
+            documentUrl: "https://example.test/",
+          });
+          return Result.Ok({ type: "text", content: "Release code: TEST" });
+        },
+      }),
+    );
   const agent = new Agent(providers, tools, new ContextManager(), {
     observationEvidence: () => ({ snapshotId: "snapshot", revision: 1 }),
   } as unknown as BrowserService);
@@ -503,18 +536,17 @@ test.each([
     expect(session.turns[0]?.status).toBe("completed");
     expect(session.turns[0]?.messages.at(-2)).toMatchObject({
       role: "tool",
-      toolCallId: "read-4",
+      toolCallId: "fresh",
       success: true,
     });
   } else {
     expect(events.at(-1)).toEqual({
       type: "error",
-      error:
-        "NO_PROGRESS_LIMIT: getTextContent keeps returning the same result for the same element",
+      error: "NO_PROGRESS_LIMIT: getTextContent was repeated during recovery",
     });
     expect(session.turns[0]?.status).toBe("failed");
   }
-  expect(requests).toHaveLength(5);
+  expect(requests).toHaveLength(recover ? 5 : 4);
 });
 
 function value<T>(result: Result<T>): T {
@@ -522,12 +554,17 @@ function value<T>(result: Result<T>): T {
   return result.value;
 }
 
-test("search recovery restores the workspace snapshot and can complete a lookup through links", async () => {
+test("search recovery leaves a wrong branch, remembers the visit, and reaches the active packet through links", async () => {
   const pages: Record<string, string> = {
-    "/": `<main><p>The code is in the active release packet, not the archive.</p>
+    "/": `<main><h1>Benchmark Preview</h1><p>The code is in the active release packet, not the archive.</p>
       <a href="/workspace">Operations workspace</a><a href="/archive">Archive index</a></main>`,
-    "/workspace": `<main><p>Choose the division queue that owns Project Heron.</p>
-      <a href="/packet">Coastal Systems: active release queue</a></main>`,
+    "/workspace": `<main><h1>Operations Workspace</h1><p>Choose the division queue that owns Project Heron.</p>
+      <a href="/digest">Coastal Systems: Project Ibis summary</a>
+      <a href="/queue">Coastal Systems: active release queue</a></main>`,
+    "/digest": `<main><h1>Cross-Project Status Digest</h1><p>This is not a release packet.</p>
+      <a href="/workspace">Back to workspace</a></main>`,
+    "/queue": `<main><h1>Coastal Systems Queue</h1><a href="/releases">Project Heron - release packets</a></main>`,
+    "/releases": `<main><h1>Release Packets for Project Heron</h1><a href="/packet">Heron active packet</a></main>`,
     "/packet":
       "<main><h1>Active release packet: Project Heron</h1><p>Release code: HRN-042</p></main>",
   };
@@ -610,7 +647,24 @@ test("search recovery restores the workspace snapshot and can complete a lookup 
         step("getAriaSnapshot", "entry", { tabId }),
         (request) => click(request, "workspace", "Operations workspace"),
         step("getAriaSnapshot", "workspace-view", { tabId }),
-        search("search-1"),
+        (request) =>
+          click(request, "digest", "Coastal Systems: Project Ibis summary"),
+        step("getAriaSnapshot", "digest-view", { tabId }),
+        (request) => {
+          const snapshot = request.messages.find(
+            (message) =>
+              message.role === "tool" && message.toolCallId === "digest-view",
+          );
+          const part =
+            snapshot?.role === "tool" ? snapshot.content[0] : undefined;
+          if (part?.type !== "text") throw new Error("Missing digest snapshot");
+          const { snapshotId } = JSON.parse(part.text.split("\n")[0] ?? "");
+          return step("findElements", "search-1", {
+            tabId,
+            snapshotId,
+            text: "  PROJECT   HERON ",
+          });
+        },
         search("search-2"),
         (request) => {
           expect(request.tools?.map(({ name }) => name)).not.toContain(
@@ -621,12 +675,39 @@ test("search recovery restores the workspace snapshot and can complete a lookup 
           );
           expect(JSON.stringify(request.messages)).toContain(goal);
           expect(JSON.stringify(request.messages)).toContain(
-            "Search is unavailable for this decision.",
+            "findElements is unavailable during recovery.",
           );
           return repeatDuringRecovery
             ? search("blocked-search")
-            : click(request, "packet", "Coastal Systems: active release queue");
+            : click(request, "back", "Back to workspace");
         },
+        step("getAriaSnapshot", "workspace-return-view", { tabId }),
+        (request) => {
+          expect(request.tools?.map(({ name }) => name)).toContain(
+            "findElements",
+          );
+          const view = request.messages.find(
+            (message) =>
+              message.role === "tool" &&
+              message.toolCallId === "workspace-return-view",
+          );
+          expect(view?.content[1]).toMatchObject({
+            type: "text",
+            text: expect.stringContaining(
+              '"label":"Coastal Systems: Project Ibis summary","destinationHeading":"Cross-Project Status Digest"',
+            ),
+          });
+          return click(
+            request,
+            "queue",
+            "Coastal Systems: active release queue",
+          );
+        },
+        step("getAriaSnapshot", "queue-view", { tabId }),
+        (request) =>
+          click(request, "releases", "Project Heron - release packets"),
+        step("getAriaSnapshot", "releases-view", { tabId }),
+        (request) => click(request, "packet", "Heron active packet"),
         step("getAriaSnapshot", "packet-view", { tabId }),
         (request) => {
           expect(JSON.stringify(request.messages)).toContain(
@@ -651,20 +732,30 @@ test("search recovery restores the workspace snapshot and can complete a lookup 
           "findElements was repeated during recovery",
         );
         expect(turn.status).toBe("failed");
-        expect(visits).toEqual(["/", "/workspace"]);
+        expect(visits).toEqual(["/", "/workspace", "/digest"]);
+        expect(requests).toHaveLength(8);
         continue;
       }
-      expect(requests[6]?.tools?.map(({ name }) => name)).toContain(
-        "findElements",
-      );
       expect(events.at(-1)).toEqual({ type: "done" });
       expect(turn.messages.at(-1)).toEqual(assistantMessage("HRN-042"));
       expect(turn.checkpoint?.pending).toEqual([]);
       expect(turn.checkpoint?.facts.map(({ action }) => action)).toEqual([
         "click",
         "click",
+        "click",
+        "click",
+        "click",
+        "click",
       ]);
-      expect(visits).toEqual(["/", "/workspace", "/packet"]);
+      expect(visits).toEqual([
+        "/",
+        "/workspace",
+        "/digest",
+        "/workspace",
+        "/queue",
+        "/releases",
+        "/packet",
+      ]);
     }
   } finally {
     const context = await runtime.ensureContext();

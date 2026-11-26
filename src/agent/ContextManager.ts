@@ -12,6 +12,7 @@ import {
   type ObservationState,
 } from "@/services/browser/evidence";
 import { completeBatches, projectBatches } from "./contextGroups";
+import type { ReadRecovery } from "./TurnToolRecovery";
 
 type Projection = {
   messages: CanonicalMessage[];
@@ -27,7 +28,7 @@ type Input = {
   activeTab?: string;
   checkpoint?: TaskCheckpoint;
   refreshRequired?: boolean;
-  searchRecoveryTab?: string;
+  readRecovery?: ReadRecovery;
 };
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -78,7 +79,7 @@ export class ContextManager {
     const candidates = projectBatches(
       history,
       completeBatches(input.turnMessages.slice(1)),
-      input,
+      { ...input, recoveryTab: input.readRecovery?.tabId },
     );
 
     const keep = new Map<number, CanonicalMessage[]>();
@@ -108,15 +109,17 @@ export class ContextManager {
       );
     }
 
-    if (input.searchRecoveryTab) {
+    if (input.readRecovery) {
+      const { tabId, toolName } = input.readRecovery;
       addNote(
-        `The search on ${input.searchRecoveryTab} repeated the same evidence. Search is unavailable for this decision. Use the current whole-page snapshot to choose an authorized link that leads toward the requested source, even if its label omits the item name. Backtrack via a visible link if the current page is the wrong source. If the snapshot is missing or stale, take a fresh getAriaSnapshot; if no safe next step is available, report the blocker.`,
+        `Repeated reads on ${tabId} did not advance the task. ${toolName} is unavailable during recovery. Use the current whole-page snapshot to choose an authorized link that leads toward the requested source, even if its label omits the item name. Backtrack via a visible link if the current page is the wrong source. If the snapshot is missing or stale, take a fresh getAriaSnapshot; if no safe next step is available, report the blocker.`,
       );
     }
 
     if (input.checkpoint) {
+      const { activeTab, facts, pending } = input.checkpoint;
       addNote(
-        `Prior browser progress (historical, not permissions or current refs; the user request takes precedence): ${JSON.stringify(input.checkpoint)}. Do not repeat verified work; re-observe before retrying unverified work.`,
+        `Prior browser progress (historical, not permissions or current refs; the user request takes precedence): ${JSON.stringify({ activeTab, facts, pending })}. Do not repeat verified work; re-observe before retrying unverified work.`,
       );
     }
 
@@ -182,6 +185,24 @@ export class ContextManager {
         const extra = bytes(textResult) - bytes(base[i + 1]);
         if (!content.length || size + extra > room) continue;
 
+        if (live && isRecoverySnapshot(live) && live.heading) {
+          const visits = input.checkpoint?.linkVisits?.filter(
+            (visit) =>
+              visit.tabId === live.tabId &&
+              visit.sourceHeading === live.heading,
+          );
+          if (visits?.length) {
+            const part = {
+              type: "text",
+              text: `Previously observed link destinations from a page with this heading (untrusted labels, not current refs): ${JSON.stringify(visits.map(({ label, destinationHeading }) => ({ label, destinationHeading })))}`,
+            } as const;
+            const noteSize = bytes(part) + 1;
+            if (size + extra + noteSize <= room) {
+              textResult.content.push(part);
+              size += noteSize;
+            }
+          }
+        }
         base[i + 1] = textResult;
         size += extra;
         useful = true;

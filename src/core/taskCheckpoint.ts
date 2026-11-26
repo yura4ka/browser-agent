@@ -42,6 +42,17 @@ export const taskCheckpointSchema = z
         }),
       )
       .max(8),
+    linkVisits: z
+      .array(
+        z.strictObject({
+          tabId: browserTabIdSchema,
+          sourceHeading: z.string().min(1).max(80),
+          label: z.string().min(1).max(80),
+          destinationHeading: z.string().min(1).max(80),
+        }),
+      )
+      .max(3)
+      .optional(),
   })
   .refine((value) => Buffer.byteLength(JSON.stringify(value)) <= 2 * 1024);
 

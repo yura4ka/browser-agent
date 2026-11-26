@@ -23,6 +23,11 @@ type ReadProgress = {
   warnedAt?: number;
 };
 
+export type ReadRecovery = {
+  tabId: string;
+  toolName: "findElements" | "getTextContent";
+};
+
 export class TurnToolRecovery {
   private readonly failures = new Map<
     string,
@@ -31,7 +36,7 @@ export class TurnToolRecovery {
   private readonly verify = new Map<string, Verification>();
   private readonly reads = new Map<string, Map<string, ReadProgress>>();
   private iteration = 0;
-  private searchRecoveryTab?: string;
+  private readRecovery?: ReadRecovery;
 
   private readonly resumed: Set<string>;
 
@@ -49,10 +54,10 @@ export class TurnToolRecovery {
     return this.verify.size > 0;
   }
 
-  takeSearchRecovery(): string | undefined {
-    const tabId = this.searchRecoveryTab;
-    this.searchRecoveryTab = undefined;
-    return tabId;
+  takeReadRecovery(): ReadRecovery | undefined {
+    const recovery = this.readRecovery;
+    this.readRecovery = undefined;
+    return recovery;
   }
 
   startIteration(included: ReadonlyMap<string, string>): void {
@@ -144,8 +149,7 @@ export class TurnToolRecovery {
       this.failures.delete(key);
       if (tabId && mutation) {
         this.reads.delete(tabId);
-        if (this.searchRecoveryTab === tabId)
-          this.searchRecoveryTab = undefined;
+        if (this.readRecovery?.tabId === tabId) this.readRecovery = undefined;
       }
       if (elementRead && tabId && ref !== undefined) {
         const noProgress = this.recordElementRead(
@@ -194,7 +198,7 @@ export class TurnToolRecovery {
           `${call.toolName} keeps returning the same page evidence`,
           "Do not repeat the read. Use the current refs to follow a relevant authorized, reversible link, change strategy, or report the blocker.",
           2,
-          observation.purpose === "search",
+          observation.purpose === "search" ? "findElements" : undefined,
         );
         if (noProgress?.kind === "NO_PROGRESS_LIMIT")
           return { ok: false, error: noProgress };
@@ -214,6 +218,20 @@ export class TurnToolRecovery {
         }
       }
     } else if (result.error instanceof ToolFailure) {
+      const miss = result.evidence;
+      if (result.error.kind === "NO_MATCH" && miss?.purpose === "search-miss") {
+        const noProgress = this.recordRead(
+          miss.tabId,
+          JSON.stringify(["search-miss", miss.snapshotId, miss.queryKey]),
+          0n,
+          "findElements keeps missing on the same observation",
+          "Do not repeat the search. Use the current snapshot to follow a relevant link or report the blocker.",
+          2,
+          "findElements",
+        );
+        return noProgress ? { ...result, error: noProgress } : result;
+      }
+
       const evidence = tabId ? this.getEvidence(tabId) : undefined;
       const state = evidenceKey(evidence);
       const count = unchanged ? previous.count + 1 : 1;
@@ -251,8 +269,10 @@ export class TurnToolRecovery {
       Bun.hash(JSON.stringify(result.value)),
       `${toolName} keeps returning the same result for the same element`,
       toolName === "getTextContent"
-        ? "Reading a link returns only its label. If it leads to the requested content and is authorized, click its current ref and take a fresh snapshot. Otherwise change strategy or report the blocker."
+        ? "Use the current snapshot to follow a relevant link or leave the wrong page. Reading the same element again will not reveal the destination."
         : "Use the existing result and take a different authorized step, or report the blocker.",
+      3,
+      toolName === "getTextContent" ? "getTextContent" : undefined,
     );
     if (noProgress) return { ok: false, error: noProgress };
   }
@@ -264,7 +284,7 @@ export class TurnToolRecovery {
     target: string,
     nextStep: string,
     warnAfter = 3,
-    recoverSearch = false,
+    recoveryTool?: ReadRecovery["toolName"],
   ): ToolFailure | undefined {
     const reads = this.reads.get(tabId) ?? new Map<string, ReadProgress>();
     this.reads.set(tabId, reads);
@@ -289,7 +309,7 @@ export class TurnToolRecovery {
     }
     if (previous.warnedAt === undefined) {
       previous.warnedAt = this.iteration;
-      if (recoverSearch) this.searchRecoveryTab = tabId;
+      if (recoveryTool) this.readRecovery = { tabId, toolName: recoveryTool };
     }
     return new ToolFailure("NO_PROGRESS", target, nextStep);
   }

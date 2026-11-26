@@ -1,9 +1,11 @@
 import { type ElementHandle, errors, type Page } from "playwright";
 import { browserDebug } from "@/core/browserDebug";
 import { Result } from "@/core/Result";
-import { toolFailure } from "@/core/toolFailure";
+import { ToolFailure, toolFailure } from "@/core/toolFailure";
 import {
   BrowserObservations,
+  normalizedSearchText,
+  observationHeading,
   renderObservation,
   staleRef,
 } from "./BrowserObservations";
@@ -218,7 +220,26 @@ export class BrowserService {
           scope,
           search,
         );
-        if (!result.ok) return result;
+        if (!result.ok) {
+          if (
+            search &&
+            result.error instanceof ToolFailure &&
+            result.error.kind === "NO_MATCH"
+          ) {
+            report?.({
+              purpose: "search-miss",
+              tabId: tab.id,
+              revision: this.observations.revision(page),
+              snapshotId: observation.id,
+              queryKey: JSON.stringify([
+                search.scopeRef ?? null,
+                search.role ?? null,
+                normalizedSearchText(search.text) ?? null,
+              ]),
+            });
+          }
+          return result;
+        }
 
         report?.({
           purpose: search ? "search" : "snapshot",
@@ -229,6 +250,8 @@ export class BrowserService {
           wholePage: observation.wholePage && !scope,
           documentUrl: page.url(),
           signature: result.value.signature,
+          heading:
+            !search && !scope ? observationHeading(observation) : undefined,
         });
         return Result.Ok(result.value.content);
       };
@@ -452,6 +475,13 @@ export class BrowserService {
       if (!connected.ok || !connected.value) return staleRef("ref");
 
       const before = reportNavigation && tab.page.url();
+      const source = reportNavigation
+        ? this.observations.latest(tab.page, session.sessionId)
+        : undefined;
+      const entry = source?.issued.get(input.ref)?.entry;
+      const label = entry?.role === "link" && entry.name?.trim().slice(0, 80);
+      const sourceHeading =
+        source && label ? observationHeading(source) : undefined;
       const revision = this.observations.revision(tab.page);
       const result = await Result.fromPromise(action(element));
 
@@ -474,6 +504,9 @@ export class BrowserService {
             tabId: tab.id,
             revision: this.observations.revision(tab.page),
             destination,
+            ...(sourceHeading && label
+              ? { link: { sourceHeading, label } }
+              : {}),
           });
         }
       }

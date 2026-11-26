@@ -20,7 +20,7 @@ type BrowserContext = {
   evidence: ReadonlyMap<ToolResultMessage, BrowserEvidence>;
   lookup: (tabId: string) => ObservationState | undefined;
   activeTab?: string;
-  searchRecoveryTab?: string;
+  recoveryTab?: string;
 };
 
 const observations = new Set([
@@ -90,7 +90,8 @@ function liveEvidence(
 ): boolean {
   if (evidence.purpose === "tabs")
     return evidence.tabIds.every((tabId) => !!lookup(tabId));
-  if (evidence.purpose === "navigation") return false;
+  if (evidence.purpose === "navigation" || evidence.purpose === "search-miss")
+    return false;
 
   const live = lookup(evidence.tabId);
   return (
@@ -139,7 +140,7 @@ export function projectBatches(
       if (live && live.purpose !== "screenshot") {
         priority = Math.max(
           priority,
-          isRecoverySnapshot(live) && live.tabId === input.searchRecoveryTab
+          isRecoverySnapshot(live) && live.tabId === input.recoveryTab
             ? 5
             : "tabId" in live && live.tabId === input.activeTab
               ? 4

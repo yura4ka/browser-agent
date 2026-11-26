@@ -12,12 +12,16 @@ import { ToolFailure, toolFailure } from "@/core/toolFailure";
 import type { ProviderManager } from "@/providers/ProviderManager";
 import type { LLMUsage, SelectedModel } from "@/providers/types";
 import type { BrowserService } from "@/services/browser/BrowserService";
-import type { BrowserEvidence } from "@/services/browser/evidence";
+import {
+  type BrowserEvidence,
+  isRecoverySnapshot,
+} from "@/services/browser/evidence";
 import type { ToolManager } from "@/tools/ToolManager";
 import type { ToolResult } from "@/tools/types";
+import { browserTabId, isBrowserMutation } from "./browserCalls";
 import type { ContextManager } from "./ContextManager";
 import { continuationCheckpoint, TurnCheckpoint } from "./TurnCheckpoint";
-import { TurnToolRecovery } from "./TurnToolRecovery";
+import { type ReadRecovery, TurnToolRecovery } from "./TurnToolRecovery";
 import type { AgentDeps, AgentEvent } from "./types";
 
 const DEFAULT_MAX_ITERATIONS = 100;
@@ -78,6 +82,7 @@ export class Agent {
       );
 
     try {
+      let refreshedRecovery: ReadRecovery | undefined;
       for (let iteration = 0; iteration < maxIterations; iteration++) {
         if (deps.signal?.aborted) {
           finish("aborted", "Aborted");
@@ -85,7 +90,7 @@ export class Agent {
           return;
         }
 
-        const searchRecoveryTab = recovery.takeSearchRecovery();
+        const readRecovery = refreshedRecovery ?? recovery.takeReadRecovery();
         const projection = this.context.buildContext({
           session: deps.session,
           newMessage: message,
@@ -95,7 +100,7 @@ export class Agent {
           activeTab: checkpoint.activeTab,
           checkpoint: checkpoint.snapshot(),
           refreshRequired: recovery.needsVerification,
-          searchRecoveryTab,
+          readRecovery,
         });
 
         if (!projection.ok) {
@@ -109,7 +114,7 @@ export class Agent {
           selected,
           deps,
           projection.value.messages,
-          searchRecoveryTab !== undefined,
+          readRecovery?.toolName,
         );
 
         if (
@@ -117,7 +122,7 @@ export class Agent {
           assistantResult.error instanceof RequestLimitError
         ) {
           if (
-            !searchRecoveryTab &&
+            !readRecovery &&
             projection.value.messages.length > 2 &&
             !deps.signal?.aborted
           ) {
@@ -133,8 +138,8 @@ export class Agent {
             assistantResult.error instanceof RequestLimitError
           ) {
             assistantResult = Result.fromCanonical(
-              searchRecoveryTab
-                ? "The provider rejected the search recovery context. Stopped rather than retrying without the browser evidence."
+              readRecovery
+                ? "The provider rejected the read recovery context. Stopped rather than retrying without the browser evidence."
                 : REQUIRED_REQUEST_LIMIT,
             );
           }
@@ -166,6 +171,8 @@ export class Agent {
           return;
         }
 
+        let advancedRecovery = false;
+        let refreshedSnapshot = false;
         for (const toolCall of toolCalls) {
           if (deps.signal?.aborted) {
             finish("aborted", "Aborted");
@@ -177,10 +184,10 @@ export class Agent {
           deps.signal?.throwIfAborted();
 
           const toolResult: ToolResult =
-            searchRecoveryTab && toolCall.toolName === "findElements"
+            readRecovery?.toolName === toolCall.toolName
               ? toolFailure(
                   "NO_PROGRESS_LIMIT",
-                  "findElements was repeated during recovery",
+                  `${toolCall.toolName} was repeated during recovery`,
                   "Use the current page to choose another authorized step.",
                 )
               : await recovery.execute(toolCall, () =>
@@ -199,6 +206,19 @@ export class Agent {
 
           const { evidence: browserEvidence, ...publicResult } = toolResult;
           if (browserEvidence) evidence.set(toolMessage, browserEvidence);
+          if (readRecovery && browserTabId(toolCall) === readRecovery.tabId) {
+            if (isBrowserMutation(toolCall.toolName)) {
+              advancedRecovery ||=
+                toolResult.ok ||
+                (toolResult.error instanceof ToolFailure &&
+                  toolResult.error.kind === "ACTION_UNCERTAIN");
+            }
+            refreshedSnapshot ||=
+              toolResult.ok &&
+              !!browserEvidence &&
+              isRecoverySnapshot(browserEvidence) &&
+              browserEvidence.tabId === readRecovery.tabId;
+          }
 
           yield {
             type: "tool-result",
@@ -217,6 +237,21 @@ export class Agent {
             return;
           }
         }
+        if (readRecovery && !advancedRecovery) {
+          if (
+            !refreshedRecovery &&
+            !recoverySnapshots.has(readRecovery.tabId) &&
+            refreshedSnapshot
+          ) {
+            refreshedRecovery = readRecovery;
+            continue;
+          }
+          const error = `NO_PROGRESS_LIMIT: ${readRecovery.toolName} repeated without finding a verified next step`;
+          finish("failed", error);
+          yield { type: "error", error };
+          return;
+        }
+        refreshedRecovery = undefined;
       }
 
       const error = `Agent stopped after ${maxIterations} iterations`;
@@ -241,7 +276,7 @@ export class Agent {
     selected: SelectedModel,
     deps: AgentDeps,
     messages: CanonicalMessage[],
-    recoveringSearch = false,
+    withheldTool?: ReadRecovery["toolName"],
   ): AsyncGenerator<
     AgentEvent,
     Result<
@@ -257,7 +292,7 @@ export class Agent {
         messages,
         tools: this.tools
           .getTools()
-          .filter(({ name }) => !recoveringSearch || name !== "findElements"),
+          .filter(({ name }) => name !== withheldTool),
         sessionId: deps.session.id,
       },
       { config: deps.config, registrationKey: selected.registrationKey },
