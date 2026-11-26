@@ -222,6 +222,7 @@ test("counts search misses by resolved observation and query, not raw snapshot a
   expect(recovery.takeReadRecovery()).toEqual({
     tabId,
     toolName: "findElements",
+    queryKey: "heron",
   });
   expect(code(await miss("heron|link"))).toBe("NO_MATCH");
   expect(recovery.takeReadRecovery()).toBeUndefined();
@@ -381,7 +382,9 @@ test.each([
       async () => ({
         ...Result.Ok([{ type: "text", content: snapshotId }] as const),
         evidence: {
-          purpose,
+          ...(purpose === "search"
+            ? { purpose, queryKey: "fixture" }
+            : { purpose }),
           tabId,
           revision,
           snapshotId,

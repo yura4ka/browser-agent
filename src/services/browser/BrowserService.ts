@@ -4,14 +4,18 @@ import { Result } from "@/core/Result";
 import { ToolFailure, toolFailure } from "@/core/toolFailure";
 import {
   BrowserObservations,
-  normalizedSearchText,
+  elementSearchKey,
   observationHeading,
   renderObservation,
   staleRef,
 } from "./BrowserObservations";
 import { BrowserPolicy } from "./BrowserPolicy";
 import { BrowserRuntime } from "./BrowserRuntime";
-import { inspectElement, readVisibleText } from "./elementProjection";
+import {
+  inspectElement,
+  readElementState,
+  readVisibleText,
+} from "./elementProjection";
 import type { ObservationState, ReportBrowserEvidence } from "./evidence";
 import { TabAccessStore } from "./TabAccessStore";
 import { TabRegistry } from "./TabRegistry";
@@ -231,18 +235,16 @@ export class BrowserService {
               tabId: tab.id,
               revision: this.observations.revision(page),
               snapshotId: observation.id,
-              queryKey: JSON.stringify([
-                search.scopeRef ?? null,
-                search.role ?? null,
-                normalizedSearchText(search.text) ?? null,
-              ]),
+              queryKey: elementSearchKey(search),
             });
           }
           return result;
         }
 
         report?.({
-          purpose: search ? "search" : "snapshot",
+          ...(search
+            ? { purpose: "search", queryKey: elementSearchKey(search) }
+            : { purpose: "snapshot" }),
           tabId: tab.id,
           revision: this.observations.revision(page),
           snapshotId: observation.id,
@@ -406,18 +408,34 @@ export class BrowserService {
     session: BrowserSessionContext,
     input: ElementTarget & { checked: boolean },
   ) {
-    return this.actOnElement(session, input, (element) =>
-      element.setChecked(input.checked),
-    );
+    return this.actOnElement(session, input, async (element) => {
+      await element.setChecked(input.checked);
+      return element.isChecked();
+    });
   }
 
   async fillText(
     session: BrowserSessionContext,
     input: ElementTarget & { text: string },
   ) {
-    return this.actOnElement(session, input, (element) =>
-      element.fill(input.text),
-    );
+    return this.actOnElement(session, input, async (element) => {
+      const maskPassword = await element.evaluate(
+        (node) => node instanceof HTMLInputElement && node.type === "password",
+      );
+      await element.fill(input.text);
+      const state = await readElementState(element, {
+        expectedText: input.text,
+        maskPassword,
+      });
+      if (state?.value === undefined || state.matchesRequested === undefined)
+        throw new Error("Current field value is unavailable");
+
+      return {
+        value: state.value,
+        matchesRequested: state.matchesRequested,
+        truncated: state.truncated === true,
+      };
+    });
   }
 
   async clear(session: BrowserSessionContext, input: ElementTarget) {
@@ -437,21 +455,24 @@ export class BrowserService {
     session: BrowserSessionContext,
     input: ElementTarget & BrowserSelectOption,
   ) {
-    const option =
-      input.type === "value"
-        ? input.value
-        : input.type === "label"
-          ? { label: input.label }
-          : { index: input.index };
-    return this.actOnElement(session, input, (element) =>
-      element.selectOption(option),
-    );
+    const { label, value, index } = input;
+    return this.actOnElement(session, input, async (element) => {
+      await element.selectOption({ label, value, index });
+      const state = await readElementState(element);
+      if (!state?.selectedOptions)
+        throw new Error("Current selection is unavailable");
+
+      return {
+        selectedOptions: state.selectedOptions,
+        truncated: state.truncated === true,
+      };
+    });
   }
 
-  private async actOnElement(
+  private async actOnElement<T>(
     session: BrowserSessionContext,
     input: ElementTarget,
-    action: (element: ElementHandle) => Promise<unknown>,
+    action: (element: ElementHandle) => Promise<T>,
     checkEnabled = true,
     reportNavigation?: ReportBrowserEvidence,
   ) {
@@ -488,7 +509,16 @@ export class BrowserService {
       const revision = this.observations.revision(tab.page);
       const result = await Result.fromPromise(action(element));
 
-      if (!result.ok) {
+      const readback =
+        result.ok && result.value !== undefined ? recheck() : undefined;
+      if (
+        readback?.ok === false &&
+        readback.error instanceof ToolFailure &&
+        readback.error.kind === "ACCESS_DENIED"
+      )
+        return readback;
+
+      if (!result.ok || readback?.ok === false) {
         return toolFailure(
           "ACTION_UNCERTAIN",
           "element action",
@@ -513,7 +543,7 @@ export class BrowserService {
           });
         }
       }
-      return Result.Ok(undefined);
+      return Result.Ok(result.value);
     });
   }
 

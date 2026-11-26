@@ -1,11 +1,15 @@
 import { browserDebug } from "@/core/browserDebug";
 import type { ToolCall } from "@/core/messages";
 import { ToolFailure, toolFailure } from "@/core/toolFailure";
+import { elementSearchKey } from "@/services/browser/BrowserObservations";
 import {
+  type BrowserEvidence,
   isRecoverySnapshot,
   type ObservationState,
 } from "@/services/browser/evidence";
 import { newTabTool } from "@/tools/tools/browser/newTabTool";
+import { findElementsArgsSchema } from "@/tools/tools/browser/schemas";
+import { selectOptionExample } from "@/tools/tools/browser/selectOptionTool";
 import type { ToolResult } from "@/tools/types";
 import { isBrowserMutation } from "./browserCalls";
 
@@ -30,15 +34,40 @@ type ScrollProgress = {
   viewport?: bigint;
 };
 
-export type ReadRecovery = {
-  tabId: string;
-  toolName: "findElements" | "getTextContent";
-};
+export type ReadRecovery = { tabId: string } & (
+  | { toolName: "findElements"; queryKey: string }
+  | { toolName: "getTextContent" }
+);
+
+export function isSearchRefinement(
+  recovery: Extract<ReadRecovery, { toolName: "findElements" }>,
+  call: ToolCall,
+): boolean {
+  const { parsed } = fingerprint(call.args);
+  const input = findElementsArgsSchema.safeParse(parsed);
+  return (
+    input.success &&
+    input.data.tabId === recovery.tabId &&
+    elementSearchKey(input.data) !== recovery.queryKey
+  );
+}
+
+function observationReadKey(observation: {
+  purpose: "search" | "snapshot";
+  documentUrl: string;
+  signature?: bigint;
+}): string {
+  return JSON.stringify([
+    observation.purpose,
+    observation.documentUrl,
+    observation.signature?.toString(),
+  ]);
+}
 
 export class TurnToolRecovery {
   private readonly failures = new Map<
     string,
-    { evidence: string; count: number }
+    { evidence: string; count: number; kind: ToolFailure["kind"] }
   >();
   private readonly verify = new Map<string, Verification>();
   private readonly reads = new Map<string, Map<string, ReadProgress>>();
@@ -48,6 +77,7 @@ export class TurnToolRecovery {
     { tabId: string; redirected: boolean }[]
   >();
   private iteration = 0;
+  private selectOptionCorrectionAt?: number;
   private readRecovery?: ReadRecovery;
 
   private readonly resumed: Set<string>;
@@ -70,6 +100,13 @@ export class TurnToolRecovery {
     const recovery = this.readRecovery;
     this.readRecovery = undefined;
     return recovery;
+  }
+
+  isNewSearchEvidence(evidence: BrowserEvidence | undefined): boolean {
+    if (evidence?.purpose !== "search" || evidence.signature === undefined)
+      return false;
+    const key = observationReadKey(evidence);
+    return this.reads.get(evidence.tabId)?.get(key)?.count === 1;
   }
 
   startIteration(included: ReadonlyMap<string, string>): void {
@@ -188,6 +225,34 @@ export class TurnToolRecovery {
 
     const result = await run();
 
+    if (call.toolName === "selectOption") {
+      if (
+        !result.ok &&
+        result.error instanceof ToolFailure &&
+        result.error.kind === "INVALID_ARGS"
+      ) {
+        const correctionAt = this.selectOptionCorrectionAt;
+        if (correctionAt !== undefined && this.iteration > correctionAt) {
+          return toolFailure(
+            "RETRY_LIMIT",
+            "selectOption arguments remained invalid after correction",
+            result.error.hint ??
+              "Report that the option could not be selected.",
+          );
+        }
+        if (correctionAt !== undefined || previous?.kind === "INVALID_ARGS") {
+          this.selectOptionCorrectionAt = this.iteration;
+          return toolFailure(
+            "INVALID_ARGS",
+            "selectOption needs a corrected call",
+            `${result.error.hint ? `${result.error.hint} ` : ""}The incomplete call did not select anything. Make one corrected attempt: copy tabId and snapshotId from the current ARIA snapshot and use the select control's ref, not an option ref. Supply exactly one of label, value, or index. Example (replace placeholders): ${selectOptionExample}. Do not resend the incomplete call or guess a ref.`,
+          );
+        }
+      } else {
+        this.selectOptionCorrectionAt = undefined;
+      }
+    }
+
     if (result.ok) {
       this.failures.delete(key);
       if (entryUrl && result.evidence?.purpose === "navigation") {
@@ -257,19 +322,23 @@ export class TurnToolRecovery {
           observation?.purpose === "snapshot") &&
         observation.signature !== undefined
       ) {
-        const key = JSON.stringify([
-          observation.purpose,
-          observation.documentUrl,
-          observation.signature.toString(),
-        ]);
+        const key = observationReadKey(observation);
         const noProgress = this.recordRead(
           observation.tabId,
           key,
           observation.signature,
           `${call.toolName} keeps returning the same page evidence`,
-          "Do not repeat the read. Use the current refs to follow a relevant authorized, reversible link, change strategy, or report the blocker.",
+          observation.purpose === "search"
+            ? "Do not repeat this query. Search for a specific field label, add a role, or scope to a relevant container. If the page is the wrong source, follow a relevant authorized link or report the blocker."
+            : "Do not repeat the read. Use the current refs to follow a relevant authorized, reversible link, change strategy, or report the blocker.",
           2,
-          observation.purpose === "search" ? "findElements" : undefined,
+          observation.purpose === "search"
+            ? {
+                tabId: observation.tabId,
+                toolName: "findElements",
+                queryKey: observation.queryKey,
+              }
+            : undefined,
         );
         if (noProgress?.kind === "NO_PROGRESS_LIMIT")
           return { ok: false, error: noProgress };
@@ -296,9 +365,13 @@ export class TurnToolRecovery {
           JSON.stringify(["search-miss", miss.snapshotId, miss.queryKey]),
           0n,
           "findElements keeps missing on the same observation",
-          "Do not repeat the search. Use the current snapshot to follow a relevant link or report the blocker.",
+          "Do not repeat this query. Try a different field label, role, or scope, follow a relevant authorized link, or report the blocker.",
           2,
-          "findElements",
+          {
+            tabId: miss.tabId,
+            toolName: "findElements",
+            queryKey: miss.queryKey,
+          },
         );
         return noProgress ? { ...result, error: noProgress } : result;
       }
@@ -310,6 +383,7 @@ export class TurnToolRecovery {
       this.failures.set(key, {
         evidence: state,
         count: result.error.kind === "ACCESS_DENIED" ? 2 : count,
+        kind: result.error.kind,
       });
 
       if (tabId && mutation && result.error.kind === "ACTION_UNCERTAIN") {
@@ -355,7 +429,7 @@ export class TurnToolRecovery {
         ? "Use the current snapshot to follow a relevant link or leave the wrong page. Reading the same element again will not reveal the destination."
         : "Use the existing result and take a different authorized step, or report the blocker.",
       3,
-      toolName === "getTextContent" ? "getTextContent" : undefined,
+      toolName === "getTextContent" ? { tabId, toolName } : undefined,
     );
     if (noProgress) return { ok: false, error: noProgress };
   }
@@ -367,7 +441,7 @@ export class TurnToolRecovery {
     target: string,
     nextStep: string,
     warnAfter = 3,
-    recoveryTool?: ReadRecovery["toolName"],
+    recovery?: ReadRecovery,
   ): ToolFailure | undefined {
     const reads = this.reads.get(tabId) ?? new Map<string, ReadProgress>();
     this.reads.set(tabId, reads);
@@ -392,7 +466,7 @@ export class TurnToolRecovery {
     }
     if (previous.warnedAt === undefined) {
       previous.warnedAt = this.iteration;
-      if (recoveryTool) this.readRecovery = { tabId, toolName: recoveryTool };
+      if (recovery) this.readRecovery = recovery;
     }
     return new ToolFailure("NO_PROGRESS", target, nextStep);
   }

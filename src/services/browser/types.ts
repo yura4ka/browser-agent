@@ -30,10 +30,11 @@ export type TabInfo = {
   origin: "agent" | "user";
 };
 
-export type BrowserSelectOption =
-  | { type: "value"; value: string }
-  | { type: "label"; label: string }
-  | { type: "index"; index: number };
+export type BrowserSelectOption = {
+  label?: string;
+  value?: string;
+  index?: number;
+};
 
 export type ElementScreenshotOptions = {
   animations?: "disabled" | "allow";

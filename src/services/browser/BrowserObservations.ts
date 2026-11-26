@@ -70,8 +70,16 @@ export function observationHeading(
   }
 }
 
-export function normalizedSearchText(text?: string) {
+function normalizedSearchText(text?: string) {
   return text?.trim().replace(/\s+/g, " ").toLowerCase() || undefined;
+}
+
+export function elementSearchKey(search: ElementSearch): string {
+  return JSON.stringify([
+    search.scopeRef ?? null,
+    search.role ?? null,
+    normalizedSearchText(search.text) ?? null,
+  ]);
 }
 
 type PageState = {

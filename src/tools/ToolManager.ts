@@ -63,6 +63,28 @@ export class ToolManager {
           );
         } else if (issue.code === "custom") {
           corrections.add(issue.message);
+        } else if (issue.code === "invalid_type" && field) {
+          const expected =
+            issue.expected === "int" ? "integer" : issue.expected;
+          corrections.add(`${field} must be of type ${expected}.`);
+        } else if (
+          issue.code === "too_small" &&
+          typeof issue.minimum === "number" &&
+          issue.origin === "number" &&
+          field
+        ) {
+          corrections.add(
+            `${field} must be ${issue.inclusive ? "at least" : "greater than"} ${issue.minimum}.`,
+          );
+        } else if (
+          issue.code === "too_big" &&
+          typeof issue.maximum === "number" &&
+          (issue.origin === "int" || issue.origin === "number") &&
+          field
+        ) {
+          corrections.add(
+            `${field} must be ${issue.inclusive ? "at most" : "less than"} ${issue.maximum}.`,
+          );
         } else {
           corrections.add(
             field

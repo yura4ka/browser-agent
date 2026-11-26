@@ -20,6 +20,7 @@ import { BrowserService } from "@/services/browser/BrowserService";
 import { JsonSessionStore } from "@/storage/JsonSessionStore";
 import { ToolManager } from "@/tools/ToolManager";
 import { createBrowserToolManager } from "@/tools/tools/browser";
+import { selectOptionArgsSchema } from "@/tools/tools/browser/schemas";
 import { createTool } from "@/tools/tools/createTool";
 import { Agent } from "./agent";
 import { ContextManager } from "./ContextManager";
@@ -565,6 +566,76 @@ test("stops the turn when repeated tool failures reach the retry limit", async (
 });
 
 test.each([
+  true,
+  false,
+])("gives selectOption one distinct correction attempt after identical invalid calls (recover: %s)", async (recover) => {
+  const session = createSession();
+  const tabId = "tab-aaaaa";
+  const toolName = "selectOption";
+  const step = (i: number, ...args: unknown[]): LLMStreamEvent[] => [
+    {
+      type: "message-complete",
+      message: assistantMessage(
+        "",
+        args.map((args, index) => ({
+          toolName,
+          callId: `select-${i}-${index}`,
+          args,
+        })),
+      ),
+    },
+  ];
+  const { providers, requests } = await createProviderManager([
+    step(1, { tabId }),
+    // A duplicate already queued in the same response is not a new model attempt.
+    step(2, { tabId }, { tabId }),
+    step(
+      3,
+      recover
+        ? { tabId, snapshotId: "snapshot", ref: "e7", label: "South Yard" }
+        : { tabId, snapshotId: "snapshot" },
+    ),
+    [{ type: "message-complete", message: assistantMessage("Done") }],
+  ]);
+  let executions = 0;
+  const tools = new ToolManager().addTool(
+    createTool({
+      name: toolName,
+      description: "Select an option.",
+      argsSchema: selectOptionArgsSchema,
+      execute: async () => {
+        executions++;
+        return Result.Ok({ type: "text", content: "Selected South Yard" });
+      },
+    }),
+  );
+
+  const agent = new Agent(providers, tools, new ContextManager(), {
+    observationEvidence: () => undefined,
+  } as unknown as BrowserService);
+  const events = await collectEvents(
+    agent.runTurn({ session, config }, userMessage("Select South Yard")),
+  );
+  expect(JSON.stringify(requests[2]?.messages)).toContain(
+    "Make one corrected attempt",
+  );
+  expect(JSON.stringify(requests[2]?.messages)).toContain(
+    "<current snapshot ID>",
+  );
+  expect(requests).toHaveLength(recover ? 4 : 3);
+  expect(executions).toBe(recover ? 1 : 0);
+  if (recover) {
+    expect(events.at(-1)).toEqual({ type: "done" });
+  } else {
+    expect(events.at(-1)).toEqual({
+      type: "error",
+      error:
+        "RETRY_LIMIT: selectOption arguments remained invalid after correction",
+    });
+  }
+});
+
+test.each([
   false,
   true,
 ])("gives the model a chance to change strategy after repeated reads (recover: %s)", async (recover) => {
@@ -783,7 +854,7 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
         },
         search("search-2"),
         (request) => {
-          expect(request.tools?.map(({ name }) => name)).not.toContain(
+          expect(request.tools?.map(({ name }) => name)).toContain(
             "findElements",
           );
           expect(request.tools?.map(({ name }) => name)).toContain(
@@ -791,7 +862,7 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
           );
           expect(JSON.stringify(request.messages)).toContain(goal);
           expect(JSON.stringify(request.messages)).toContain(
-            "findElements is unavailable during recovery.",
+            "try one different text, role, or scope in findElements",
           );
           return repeatDuringRecovery
             ? search("blocked-search")
@@ -873,6 +944,172 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
         "/packet",
       ]);
     }
+  } finally {
+    const context = await runtime.ensureContext();
+    if (context.ok) await context.value.browser()?.close();
+    server.stop(true);
+  }
+}, 15_000);
+
+test.each([
+  { refinement: "harbor inspection window", completes: true },
+  { refinement: "incident appendix", completes: false },
+  { refinement: "missing field", completes: false },
+])("recovers a truncated appendix search with $refinement", async ({
+  refinement,
+  completes,
+}) => {
+  const fields = [
+    ["harbor inspection window", "Tuesday 09:30 UTC"],
+    ["sensor threshold", "18.7 psi"],
+    ["backup operator", "Mira Sol"],
+  ] as const;
+  const filler =
+    "<p>This note is not part of the active incident appendix.</p>";
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      new Response(
+        `<main><h1>District Operations Brief</h1>${filler.repeat(115)}
+          <section><h2>Active Incident Appendix - Appendix K-7</h2>
+            ${fields.map(([label, value]) => `<p>The ${label} is <strong>${value}</strong>.</p>`).join("")}
+          </section></main>`,
+        { headers: { "Content-Type": "text/html" } },
+      ),
+  });
+  const { PLAYWRIGHT_CHROMIUM_EXECUTABLE } = process.env;
+  const runtime = new BrowserRuntime({
+    headless: true,
+    executablePath:
+      PLAYWRIGHT_CHROMIUM_EXECUTABLE || Bun.which("chromium") || undefined,
+  });
+  const browser = new BrowserService(runtime);
+  const session = createSession({ id: crypto.randomUUID() });
+  const localConfig = {
+    ...config,
+    preferences: { ...config.preferences, allowedUrls: [server.url.href] },
+  };
+
+  try {
+    const tabId = value(
+      await browser.createTab(
+        { sessionId: session.id, config: localConfig },
+        server.url.href,
+      ),
+    );
+    const calls = (
+      ...toolCalls: NonNullable<AssistantMessage["toolCalls"]>
+    ): LLMStreamEvent[] => [
+      { type: "message-complete", message: assistantMessage("", toolCalls) },
+    ];
+    const text = (request: ChatRequest, id: string) => {
+      const message = request.messages.find(
+        (message) => message.role === "tool" && message.toolCallId === id,
+      );
+      const part = message?.role === "tool" ? message.content[0] : undefined;
+      if (part?.type !== "text") throw new Error(`Missing tool result: ${id}`);
+      return part.text;
+    };
+    const search = (callId: string, text: string, snapshotId?: string) => ({
+      callId,
+      toolName: "findElements",
+      args: { tabId, text, ...(snapshotId ? { snapshotId } : {}) },
+    });
+    let snapshotId: string;
+    const expected = fields.map(([, value]) => value).join("\n");
+    const { providers, requests } = await createProviderManager([
+      calls({
+        callId: "overview",
+        toolName: "getAriaSnapshot",
+        args: { tabId },
+      }),
+      (request) => {
+        const overview = text(request, "overview");
+        const header = JSON.parse(overview.split("\n")[0] ?? "");
+        expect(header.truncated).toBe(true);
+        expect(overview).not.toContain("harbor inspection window");
+        snapshotId = header.snapshotId;
+        return calls(search("broad", "Appendix", snapshotId));
+      },
+      (request) => {
+        expect(text(request, "broad")).toContain('"truncated":true');
+        return calls({
+          callId: "links",
+          toolName: "findElements",
+          args: { tabId, role: "link" },
+        });
+      },
+      (request) => {
+        expect(text(request, "links")).toContain("NO_MATCH");
+        return calls(search("repeat", " APPENDIX "));
+      },
+      (request) => {
+        expect(JSON.stringify(request.messages)).toContain("NO_PROGRESS:");
+        return calls(
+          search("refinement", refinement, snapshotId),
+          ...(completes
+            ? fields
+                .slice(1)
+                .map(([label], index) =>
+                  search(`field-${index + 1}`, label, snapshotId),
+                )
+            : []),
+        );
+      },
+      (request) =>
+        calls(
+          ...fields.map((_, index) => {
+            const [header, match] = text(
+              request,
+              index === 0 ? "refinement" : `field-${index}`,
+            )
+              .split("\n")
+              .map((line) => JSON.parse(line));
+            expect(header).toMatchObject({
+              snapshotId,
+              status: "MATCH",
+              generation: "cached",
+            });
+            return {
+              callId: `read-${index}`,
+              toolName: "getTextContent",
+              args: { tabId, snapshotId, ref: match.ref },
+            };
+          }),
+        ),
+      (request) => {
+        for (const [index, [label, value]] of fields.entries()) {
+          expect(text(request, `read-${index}`)).toContain(
+            `The ${label} is ${value}`,
+          );
+        }
+        return [
+          { type: "message-complete", message: assistantMessage(expected) },
+        ];
+      },
+    ]);
+    await collectEvents(
+      new Agent(
+        providers,
+        createBrowserToolManager(),
+        new ContextManager(),
+        browser,
+      ).runTurn(
+        { session, config: localConfig },
+        userMessage("Read the three active appendix values."),
+      ),
+    );
+    const turn = session.turns[0];
+    if (!completes) {
+      expect(turn.status).toBe("failed");
+      expect(turn.error).toContain("NO_PROGRESS_LIMIT");
+      expect(requests).toHaveLength(5);
+      return;
+    }
+    expect(turn.error).toBeUndefined();
+    expect(turn.status).toBe("completed");
+    expect(turn.messages.at(-1)).toEqual(assistantMessage(expected));
   } finally {
     const context = await runtime.ensureContext();
     if (context.ok) await context.value.browser()?.close();

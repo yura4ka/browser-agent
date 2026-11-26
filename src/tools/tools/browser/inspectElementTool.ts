@@ -5,7 +5,7 @@ import { elementTargetArgsSchema } from "./schemas";
 export const inspectElementTool = createTool({
   name: "inspectElement",
   description:
-    "Read allowlisted metadata about a current element ref: tag, role, input type and state, never HTML or field values.",
+    "Read metadata and live form state for a current element ref: text field value, checked state, or selected options. Password values are masked. Does not return HTML or hidden input values.",
   argsSchema: elementTargetArgsSchema,
   execute: async (context, args) => {
     const result = await context.browser.inspectElement(

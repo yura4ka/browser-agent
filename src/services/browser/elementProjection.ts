@@ -3,15 +3,35 @@
 import type { ElementHandle } from "playwright";
 import { ariaRoles } from "./ariaRoles";
 
+type ElementProjection = {
+  tag?: string;
+  role?: string;
+  type?: string;
+  state?: Partial<Record<string, boolean | "mixed">>;
+  allowName?: boolean;
+  text?: string;
+  value?: string;
+  matchesRequested?: boolean;
+  selectedOptions?: { label: string; value: string }[];
+  truncated?: boolean;
+};
+
 // This function runs inside the target's frame. Only return the requested
-// projection; never transfer HTML, live values, or arbitrary attributes.
+// projection; never transfer HTML, raw passwords, or arbitrary attributes.
 export function projectElement(
   element: Node,
   {
     mode,
     roles,
-  }: { mode: "label" | "text" | "inspect"; roles?: readonly string[] },
-) {
+    expectedText,
+    maskPassword,
+  }: {
+    mode: "label" | "text" | "inspect";
+    roles?: readonly string[];
+    expectedText?: string;
+    maskPassword?: boolean;
+  },
+): ElementProjection | null {
   if (!(element instanceof Element) || !element.isConnected) return null;
 
   const privateSelector =
@@ -68,13 +88,74 @@ export function projectElement(
     if (element instanceof HTMLDetailsElement) state.open = element.open;
     if (element instanceof HTMLSelectElement) state.multiple = element.multiple;
 
-    return {
+    const metadata = {
       tag: tags.includes(tag) ? tag : "other",
       ...(roles?.includes(role) ? { role } : {}),
       // The IDL property is a browser-normalized input type, not the raw attribute.
       ...(element instanceof HTMLInputElement ? { type: element.type } : {}),
       state,
     };
+
+    if (
+      !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    )
+      return metadata;
+
+    if (element instanceof HTMLSelectElement) {
+      const selectedOptions = [];
+      let truncated = element.selectedOptions.length > 10;
+      for (let i = 0; i < Math.min(element.selectedOptions.length, 10); i++) {
+        const option = element.selectedOptions[i];
+        if (!option) break;
+        const { label, value } = option;
+        truncated ||= label.length > 80 || value.length > 80;
+        selectedOptions.push({
+          label: prefix(label, 80),
+          value: prefix(value, 80),
+        });
+      }
+      return {
+        ...metadata,
+        selectedOptions,
+        ...(truncated ? { truncated } : {}),
+      };
+    }
+
+    let value: string;
+    if (element instanceof HTMLInputElement) {
+      if (
+        !/^(text|search|tel|url|email|password|number|date|datetime-local|month|time|week|color|range)$/.test(
+          element.type,
+        )
+      )
+        return metadata;
+      value = element.value;
+    } else if (element instanceof HTMLTextAreaElement) {
+      value = element.value;
+    } else if (element instanceof HTMLElement && element.isContentEditable) {
+      value = element.innerText;
+    } else {
+      return metadata;
+    }
+
+    const password =
+      maskPassword ||
+      (element instanceof HTMLInputElement && element.type === "password");
+    return {
+      ...metadata,
+      value: password ? "<password hidden>" : prefix(value, 240),
+      ...(!password && value.length > 240 ? { truncated: true } : {}),
+      ...(expectedText !== undefined
+        ? { matchesRequested: value === expectedText }
+        : {}),
+    };
+  }
+
+  function prefix(text: string, limit: number) {
+    // Avoid returning a dangling high surrogate at the truncation boundary.
+    return text.length > limit
+      ? text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "")
+      : text;
   }
 
   if (mode === "label") {
@@ -190,11 +271,19 @@ export function projectElement(
 const utf8 = new TextEncoder();
 export const utf8Length = (text: string) => utf8.encode(text).length;
 
-export async function inspectElement(handle: ElementHandle) {
-  const fields = await handle.evaluate(projectElement, {
+export function readElementState(
+  handle: ElementHandle,
+  options?: { expectedText: string; maskPassword: boolean },
+) {
+  return handle.evaluate(projectElement, {
     mode: "inspect",
     roles: ariaRoles,
+    ...options,
   } as const);
+}
+
+export async function inspectElement(handle: ElementHandle) {
+  const fields = await readElementState(handle);
   if (!fields) return null;
 
   const output: Record<string, unknown> = {};

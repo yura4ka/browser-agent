@@ -111,8 +111,12 @@ export class ContextManager {
 
     if (input.readRecovery) {
       const { tabId, toolName } = input.readRecovery;
+      const nextRead =
+        toolName === "findElements"
+          ? "Do not repeat the query. On the affected tab you can try one different text, role, or scope in findElements; prefer the requested field label if the page is the right source."
+          : `${toolName} is unavailable during recovery.`;
       addNote(
-        `Repeated reads on ${tabId} did not advance the task. ${toolName} is unavailable during recovery. Use the current whole-page snapshot to choose an authorized link that leads toward the requested source, even if its label omits the item name. Backtrack via a visible link if the current page is the wrong source. If the snapshot is missing or stale, take a fresh getAriaSnapshot; if no safe next step is available, report the blocker.`,
+        `Repeated reads on ${tabId} did not advance the task. ${nextRead} If the current page is the wrong source, use the current whole-page snapshot to choose an authorized link or backtrack via a visible link. If the snapshot is missing or stale, take a fresh getAriaSnapshot; if no safe next step is available, report the blocker.`,
       );
     }
 

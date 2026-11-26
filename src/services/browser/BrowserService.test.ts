@@ -753,8 +753,16 @@ describe("browser ref contract", () => {
     value(
       await browser.selectOption(first, {
         ...target("Choice"),
-        type: "label",
         label: "Second",
+      }),
+    );
+    expect(await page.getByLabel("Choice").inputValue()).toBe("Second");
+    value(await browser.selectOption(first, { ...target("Choice"), index: 0 }));
+    expect(await page.getByLabel("Choice").inputValue()).toBe("First");
+    value(
+      await browser.selectOption(first, {
+        ...target("Choice"),
+        value: "Second",
       }),
     );
     expect(await page.getByLabel("Choice").inputValue()).toBe("Second");
@@ -762,6 +770,101 @@ describe("browser ref contract", () => {
       "NOT_ACTIONABLE",
     );
     await page.close();
+  });
+
+  test("form tools report actual live values without exposing passwords", async () => {
+    const { page, tabId } = await fixture(`
+      <input aria-label="Contact" value="Default" oninput="this.value = this.value.toUpperCase()">
+      <input aria-label="Password" type="password" value="initial-secret">
+      <textarea aria-label="Notes">Default notes</textarea>
+      <div contenteditable role="textbox" aria-label="Editor">Default editor</div>
+      <input type="checkbox" aria-label="Confirmed">
+      <select aria-label="Choice" multiple onchange="this.options[0].selected = true">
+        <option value="first">First choice</option><option value="second">Second choice</option>
+      </select>
+    `);
+    try {
+      const view = observation(await browser.getAriaSnapshot(first, { tabId }));
+      const target = (name: string) => ({
+        tabId,
+        snapshotId: view.snapshotId,
+        ref: view.byName(name),
+      });
+      const manager = createBrowserToolManager();
+      const execute = async (toolName: string, args: unknown) => {
+        const [output] = value(
+          await manager.execute(
+            { browser, session: first },
+            { toolName, args, callId: "test" },
+          ),
+        );
+        if (output?.type !== "text")
+          throw new Error("Expected text tool output");
+        return output.content;
+      };
+
+      expect(
+        await execute("fillText", { ...target("Contact"), text: "Riley Chen" }),
+      ).toBe("Current value: RILEY CHEN\nMatches requested text: false");
+      expect(
+        JSON.parse(await execute("inspectElement", target("Contact"))),
+      ).toMatchObject({ value: "RILEY CHEN" });
+      expect(
+        await execute("fillText", {
+          ...target("Password"),
+          text: "updated-secret",
+        }),
+      ).toBe("Current value: <password hidden>\nMatches requested text: true");
+      const password = await execute("inspectElement", target("Password"));
+      expect(JSON.parse(password)).toMatchObject({
+        value: "<password hidden>",
+      });
+      expect(password).not.toContain("updated-secret");
+
+      for (const name of ["Notes", "Editor"]) {
+        expect(
+          await execute("fillText", {
+            ...target(name),
+            text: `Updated ${name}`,
+          }),
+        ).toBe(`Current value: Updated ${name}\nMatches requested text: true`);
+        expect(
+          JSON.parse(await execute("inspectElement", target(name))),
+        ).toMatchObject({ value: `Updated ${name}` });
+      }
+
+      expect(
+        await execute("setChecked", { ...target("Confirmed"), checked: true }),
+      ).toBe("Current checked state: true");
+      expect(
+        JSON.parse(await execute("inspectElement", target("Confirmed"))),
+      ).toMatchObject({ state: { checked: true } });
+
+      const selectedOptions = [
+        { label: "First choice", value: "first" },
+        { label: "Second choice", value: "second" },
+      ];
+      expect(
+        JSON.parse(
+          await execute("selectOption", {
+            ...target("Choice"),
+            label: "Second choice",
+          }),
+        ),
+      ).toEqual({ selectedOptions, truncated: false });
+      expect(
+        JSON.parse(await execute("inspectElement", target("Choice"))),
+      ).toMatchObject({ selectedOptions });
+
+      const fresh = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      expect(fresh.text).not.toMatch(
+        /RILEY CHEN|updated-secret|Updated Notes|Updated Editor/,
+      );
+    } finally {
+      await page.close();
+    }
   });
 
   test("inspection and text projections omit raw markup and private values and enforce UTF-8 caps", async () => {
@@ -827,6 +930,59 @@ describe("browser ref contract", () => {
     ).not.toMatch(/private-|<script|<path|onclick|data-private/);
     expect(text).toContain("Public link");
     await page.close();
+  });
+
+  test("selectOption publishes a flat schema and validates exactly one option field", async () => {
+    const manager = createBrowserToolManager();
+    const tool = manager.getTools().find(({ name }) => name === "selectOption");
+    expect(tool?.parameters).toMatchObject({
+      type: "object",
+      properties: {
+        label: { type: "string" },
+        value: { type: "string" },
+        index: { type: "integer", minimum: 0 },
+      },
+      required: ["tabId", "snapshotId", "ref"],
+      additionalProperties: false,
+      minProperties: 4,
+      maxProperties: 4,
+    });
+    expect(tool?.parameters).not.toHaveProperty("oneOf");
+    expect(tool?.parameters).not.toHaveProperty("properties.type");
+
+    const target = { tabId: "tab-97e0f", snapshotId: "s-current", ref: "e7" };
+    const hint = async (args: unknown) => {
+      const result = await manager.execute(
+        { browser, session: first },
+        { toolName: "selectOption", args, callId: "test" },
+      );
+      expect(failure(result)).toBe("INVALID_ARGS");
+      if (result.ok) throw new Error("Expected invalid selectOption arguments");
+      return result.error.hint;
+    };
+    const modes = "Provide exactly one of label, value, or index.";
+    expect(await hint('{"tabId":"tab-97e0f"}')).toBe(
+      `${modes} Provide the required fields: snapshotId, ref.`,
+    );
+    const oldShape = await hint({
+      ...target,
+      type: "private-input",
+      label: "South Yard",
+    });
+    expect(oldShape).toBe("Remove unsupported fields from the arguments.");
+    expect(await hint(target)).toBe(modes);
+    expect(await hint({ ...target, label: "South Yard", index: 0 })).toBe(
+      modes,
+    );
+    expect(await hint({ ...target, label: 123 })).toBe(
+      "label must be of type string.",
+    );
+    expect(await hint({ ...target, index: -1 })).toBe(
+      "index must be at least 0.",
+    );
+    expect(await hint({ ...target, index: 0.5 })).toBe(
+      "index must be of type integer.",
+    );
   });
 
   test("default schemas have no locator language and validation never echoes wrong values", async () => {

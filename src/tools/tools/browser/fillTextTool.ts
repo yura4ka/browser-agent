@@ -5,12 +5,17 @@ import { elementTargetArgsSchema } from "./schemas";
 
 export const fillTextTool = createTool({
   name: "fillText",
-  description: "Fill text into an input.",
+  description:
+    "Replace field text and report its live value after filling. Password values are masked.",
   argsSchema: elementTargetArgsSchema.extend({ text: z.string() }),
   execute: async (context, args) => {
     const result = await context.browser.fillText(context.session, args);
     if (Result.isErr(result)) return result;
 
-    return Result.Ok({ type: "text", content: "Filled text" });
+    const { value, matchesRequested, truncated } = result.value;
+    return Result.Ok({
+      type: "text",
+      content: `Current value: ${value}${truncated ? " [truncated]" : ""}\nMatches requested text: ${matchesRequested}`,
+    });
   },
 });

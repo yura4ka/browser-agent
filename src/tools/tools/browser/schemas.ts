@@ -45,20 +45,30 @@ export const findElementsArgsSchema = scopeArgsSchema
     dependentRequired: { scopeRef: ["snapshotId"] },
   });
 
-export const selectOptionArgsSchema = z.discriminatedUnion("type", [
-  elementTargetArgsSchema.extend({
-    type: z.literal("value"),
-    value: z.string(),
-  }),
-  elementTargetArgsSchema.extend({
-    type: z.literal("label"),
-    label: z.string(),
-  }),
-  elementTargetArgsSchema.extend({
-    type: z.literal("index"),
-    index: z.number().int().min(0),
-  }),
-]);
+const selectOptionFields = z.object({
+  label: z.string().optional().describe("The exact visible option label."),
+  value: z.string().optional().describe("The exact option value."),
+  index: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe("The zero-based option index."),
+});
+
+export const selectOptionArgsSchema = elementTargetArgsSchema
+  .extend(selectOptionFields.shape)
+  .refine(
+    ({ label, value, index }) =>
+      [label, value, index].filter((field) => field !== undefined).length === 1,
+    {
+      message: "Provide exactly one of label, value, or index.",
+      // Explain the option requirement even when the target fields are missing.
+      when: ({ value }) => selectOptionFields.safeParse(value).success,
+    },
+  )
+  // Three required target fields plus exactly one option; no extra keys.
+  .meta({ minProperties: 4, maxProperties: 4 });
 
 const elementScreenshotOptions = z.strictObject({
   animations: z.enum(["disabled", "allow"]).optional(),

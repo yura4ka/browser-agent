@@ -21,7 +21,11 @@ import type { ToolResult } from "@/tools/types";
 import { browserTabId, isBrowserMutation } from "./browserCalls";
 import type { ContextManager } from "./ContextManager";
 import { continuationCheckpoint, TurnCheckpoint } from "./TurnCheckpoint";
-import { type ReadRecovery, TurnToolRecovery } from "./TurnToolRecovery";
+import {
+  isSearchRefinement,
+  type ReadRecovery,
+  TurnToolRecovery,
+} from "./TurnToolRecovery";
 import type { AgentDeps, AgentEvent } from "./types";
 
 const DEFAULT_MAX_ITERATIONS = 100;
@@ -88,6 +92,7 @@ export class Agent {
 
     try {
       let refreshedRecovery: ReadRecovery | undefined;
+      let attemptedSearchRecovery: ReadRecovery | undefined;
       for (let iteration = 0; iteration < maxIterations; iteration++) {
         if (deps.signal?.aborted) {
           finish("aborted", "Aborted");
@@ -119,7 +124,9 @@ export class Agent {
           selected,
           deps,
           projection.value.messages,
-          readRecovery?.toolName,
+          readRecovery?.toolName === "getTextContent"
+            ? readRecovery.toolName
+            : undefined,
         );
 
         if (
@@ -192,6 +199,7 @@ export class Agent {
 
         let advancedRecovery = false;
         let refreshedSnapshot = false;
+        let refinedSearch = false;
         for (const toolCall of toolCalls) {
           if (deps.signal?.aborted) {
             finish("aborted", "Aborted");
@@ -202,8 +210,17 @@ export class Agent {
           yield { type: "tool-call", call: toolCall };
           deps.signal?.throwIfAborted();
 
+          const recoveringRead =
+            !refinedSearch && readRecovery?.toolName === toolCall.toolName;
+          const tryRefinement =
+            recoveringRead &&
+            readRecovery?.toolName === "findElements" &&
+            attemptedSearchRecovery !== readRecovery &&
+            isSearchRefinement(readRecovery, toolCall);
+          if (tryRefinement) attemptedSearchRecovery = readRecovery;
+
           const toolResult: ToolResult =
-            readRecovery?.toolName === toolCall.toolName
+            recoveringRead && !tryRefinement
               ? toolFailure(
                   "NO_PROGRESS_LIMIT",
                   `${toolCall.toolName} was repeated during recovery`,
@@ -225,6 +242,10 @@ export class Agent {
 
           const { evidence: browserEvidence, ...publicResult } = toolResult;
           if (browserEvidence) evidence.set(toolMessage, browserEvidence);
+          if (tryRefinement && toolResult.ok) {
+            refinedSearch = recovery.isNewSearchEvidence(browserEvidence);
+            advancedRecovery ||= refinedSearch;
+          }
           if (readRecovery && browserTabId(toolCall) === readRecovery.tabId) {
             if (isBrowserMutation(toolCall.toolName)) {
               advancedRecovery ||=

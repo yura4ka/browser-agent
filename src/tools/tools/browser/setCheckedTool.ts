@@ -5,7 +5,8 @@ import { elementTargetArgsSchema } from "./schemas";
 
 export const setCheckedTool = createTool({
   name: "setChecked",
-  description: "Set checkbox or radio checked state.",
+  description:
+    "Set checkbox or radio checked state and report the live state afterward.",
   argsSchema: elementTargetArgsSchema.extend({ checked: z.boolean() }),
   execute: async (context, args) => {
     const result = await context.browser.setChecked(context.session, args);
@@ -13,7 +14,7 @@ export const setCheckedTool = createTool({
 
     return Result.Ok({
       type: "text",
-      content: `Set checked state to ${args.checked}`,
+      content: `Current checked state: ${result.value}`,
     });
   },
 });
