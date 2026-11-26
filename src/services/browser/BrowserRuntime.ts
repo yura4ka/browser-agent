@@ -23,6 +23,11 @@ export class BrowserRuntime {
     return this.context;
   }
 
+  async close(): Promise<void> {
+    const context = await this.context;
+    if (context?.ok) await context.value.browser()?.close();
+  }
+
   private getBlocker(): Promise<PlaywrightBlocker> {
     if (this.blocker) return this.blocker;
 

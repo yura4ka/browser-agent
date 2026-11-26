@@ -448,6 +448,75 @@ describe("Agent", () => {
   });
 });
 
+test.each([
+  false,
+  true,
+])("gives the model a chance to change strategy after repeated reads (recover: %s)", async (recover) => {
+  const session = createSession();
+  const readStep = (i: number, ref = "e1"): LLMStreamEvent[] => [
+    {
+      type: "message-complete",
+      message: assistantMessage("", [
+        {
+          toolName: "getTextContent",
+          callId: `read-${i}`,
+          args: { tabId: "tab", snapshotId: "snapshot", ref },
+        },
+      ]),
+    },
+  ];
+  const { providers, requests } = await createProviderManager([
+    readStep(1),
+    readStep(2),
+    readStep(3),
+    (request) => {
+      expect(JSON.stringify(request.messages)).toContain(
+        "Reading a link returns only its label.",
+      );
+      return readStep(4, recover ? "e2" : "e1");
+    },
+    recover
+      ? [{ type: "message-complete", message: assistantMessage("Done") }]
+      : readStep(5),
+  ]);
+  const tools = new ToolManager().addTool(
+    createTool({
+      name: "getTextContent",
+      description: "Read visible text.",
+      argsSchema: z.object({
+        tabId: z.string(),
+        snapshotId: z.string(),
+        ref: z.string(),
+      }),
+      execute: async () =>
+        Result.Ok({ type: "text", content: "Active packet" }),
+    }),
+  );
+  const agent = new Agent(providers, tools, new ContextManager(), {
+    observationEvidence: () => ({ snapshotId: "snapshot", revision: 1 }),
+  } as unknown as BrowserService);
+  const events = await collectEvents(
+    agent.runTurn({ session, config }, userMessage("Find the active packet")),
+  );
+  if (recover) {
+    expect(events.at(-1)).toEqual({ type: "done" });
+    expect(session.turns[0]?.status).toBe("completed");
+    expect(session.turns[0]?.messages.at(-2)).toMatchObject({
+      role: "tool",
+      toolCallId: "read-4",
+      success: true,
+    });
+  } else {
+    expect(events.at(-1)).toEqual({
+      type: "error",
+      error:
+        "NO_PROGRESS_LIMIT: getTextContent keeps returning the same result for the same element",
+    });
+    expect(session.turns[0]?.status).toBe("failed");
+  }
+  expect(requests).toHaveLength(5);
+});
+
 function value<T>(result: Result<T>): T {
   if (!result.ok) throw result.error;
   return result.value;

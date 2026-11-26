@@ -8,6 +8,7 @@ import type {
 import { type CanonicalError, Result } from "@/core/Result";
 import type { AgentSession, AgentTurnStatus } from "@/core/session";
 import type { TaskCheckpoint } from "@/core/taskCheckpoint";
+import { ToolFailure } from "@/core/toolFailure";
 import type { ProviderManager } from "@/providers/ProviderManager";
 import type { LLMUsage, SelectedModel } from "@/providers/types";
 import type { BrowserService } from "@/services/browser/BrowserService";
@@ -186,6 +187,17 @@ export class Agent {
             callId: toolCall.callId,
             result: publicResult,
           };
+
+          if (
+            !toolResult.ok &&
+            toolResult.error instanceof ToolFailure &&
+            toolResult.error.kind === "NO_PROGRESS_LIMIT"
+          ) {
+            const error = toolResult.error.message;
+            finish("failed", error);
+            yield { type: "error", error };
+            return;
+          }
         }
       }
 

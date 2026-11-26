@@ -114,3 +114,59 @@ test("a failed observation cannot bypass the retry limit by invalidating its own
   expect(code(await execute())).toBe("RETRY_LIMIT");
   expect(revision).toBe(2);
 });
+
+function readElement(
+  recovery: TurnToolRecovery,
+  args: { tabId: string; snapshotId: string; ref: string },
+  content = "Active packet",
+) {
+  return recovery.execute(
+    { toolName: "getTextContent", callId: "read", args },
+    async () => Result.Ok([{ type: "text", content }]),
+  );
+}
+
+test("warns on repeated successful reads across snapshot generations before stopping", async () => {
+  let revision = 1;
+  let snapshotId = "first";
+  const recovery = new TurnToolRecovery(() => ({ revision, snapshotId }));
+  const read = () =>
+    readElement(recovery, { tabId: "tab", snapshotId, ref: "e1" });
+
+  recovery.startIteration(new Map());
+  expect((await read()).ok).toBe(true);
+  expect((await read()).ok).toBe(true);
+  expect(code(await read())).toBe("NO_PROGRESS");
+  expect(code(await read())).toBe("NO_PROGRESS");
+  expect(code(await read())).toBe("NO_PROGRESS");
+
+  snapshotId = "refreshed";
+  revision++;
+  recovery.startIteration(new Map([["tab", snapshotId]]));
+  expect(code(await read())).toBe("NO_PROGRESS_LIMIT");
+});
+
+test("different targets and new output are allowed, and mutations reset the affected tab", async () => {
+  const recovery = new TurnToolRecovery(() => ({ revision: 1 }));
+  const args = { tabId: "tab", snapshotId: "snapshot", ref: "e1" };
+
+  await readElement(recovery, args);
+  await readElement(recovery, args);
+  expect((await readElement(recovery, { ...args, ref: "e2" })).ok).toBe(true);
+  expect((await readElement(recovery, { ...args, tabId: "other" })).ok).toBe(
+    true,
+  );
+  expect(code(await readElement(recovery, args))).toBe("NO_PROGRESS");
+
+  expect((await readElement(recovery, args, "Updated packet")).ok).toBe(true);
+  expect((await readElement(recovery, args, "Updated packet")).ok).toBe(true);
+  expect(code(await readElement(recovery, args, "Updated packet"))).toBe(
+    "NO_PROGRESS",
+  );
+
+  await recovery.execute(
+    { toolName: "click", callId: "click", args },
+    async () => Result.Ok([]),
+  );
+  expect((await readElement(recovery, args, "Updated packet")).ok).toBe(true);
+});

@@ -29,6 +29,7 @@ export type AppControllerDeps = {
   providers?: ProviderManager;
   sessions?: SessionStore;
   chatService?: ChatService;
+  browser?: BrowserService;
   chatgpt?: ChatGPTAccountService;
   chatgptFetch?: typeof fetch;
 };
@@ -50,7 +51,7 @@ export class AppController {
     this.config = deps.config ?? new ConfigService();
     this.providers = deps.providers ?? new ProviderManager();
     this.sessions = deps.sessions ?? new JsonSessionStore("./data/sessions");
-    this.chatService = deps.chatService ?? this.createChatService();
+    this.chatService = deps.chatService ?? this.createChatService(deps.browser);
     this.chatgpt = deps.chatgpt;
     this.chatgptFetch = deps.chatgptFetch;
   }
@@ -391,8 +392,7 @@ export class AppController {
     }
   }
 
-  private createChatService(): ChatService {
-    const browser = new BrowserService();
+  private createChatService(browser = new BrowserService()): ChatService {
     const tools = createBrowserToolManager();
     const agent = new Agent(
       this.providers,

@@ -10,7 +10,9 @@ type ToolFailureKind =
   | "BROWSER_ERROR"
   | "ACTION_UNCERTAIN"
   | "VERIFY_REQUIRED"
-  | "RETRY_LIMIT";
+  | "RETRY_LIMIT"
+  | "NO_PROGRESS"
+  | "NO_PROGRESS_LIMIT";
 
 export class ToolFailure extends CanonicalError {
   constructor(

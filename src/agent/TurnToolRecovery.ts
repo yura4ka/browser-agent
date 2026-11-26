@@ -17,12 +17,20 @@ type Verification = {
     | "snapshot-no-longer-current";
 };
 
+type ElementRead = {
+  output: bigint;
+  count: number;
+  warnedAt?: number;
+};
+
 export class TurnToolRecovery {
   private readonly failures = new Map<
     string,
     { evidence: string; count: number }
   >();
   private readonly verify = new Map<string, Verification>();
+  private readonly elementReads = new Map<string, Map<string, ElementRead>>();
+  private iteration = 0;
 
   private readonly resumed: Set<string>;
 
@@ -41,6 +49,7 @@ export class TurnToolRecovery {
   }
 
   startIteration(included: ReadonlyMap<string, string>): void {
+    this.iteration++;
     for (const [tabId, pending] of this.verify) {
       if (!pending.refreshed) continue;
       const includedSnapshotId = included.get(tabId);
@@ -77,7 +86,9 @@ export class TurnToolRecovery {
     call: ToolCall,
     run: () => Promise<ToolResult>,
   ): Promise<ToolResult> {
-    const { hash, tabId } = fingerprint(call.args);
+    const elementRead =
+      call.toolName === "getTextContent" || call.toolName === "inspectElement";
+    const { hash, tabId, ref } = fingerprint(call.args);
     const key = `${call.toolName}:${hash}`;
 
     const mutation = isBrowserMutation(call.toolName);
@@ -124,6 +135,16 @@ export class TurnToolRecovery {
 
     if (result.ok) {
       this.failures.delete(key);
+      if (tabId && mutation) this.elementReads.delete(tabId);
+      if (elementRead && tabId && ref !== undefined) {
+        const noProgress = this.recordElementRead(
+          call.toolName,
+          tabId,
+          ref,
+          result,
+        );
+        if (noProgress) return noProgress;
+      }
 
       const pending =
         tabId && call.toolName === "getAriaSnapshot"
@@ -153,6 +174,7 @@ export class TurnToolRecovery {
       });
 
       if (tabId && mutation && result.error.kind === "ACTION_UNCERTAIN") {
+        this.elementReads.delete(tabId);
         this.verify.set(tabId, { blockedAt: evidence?.snapshotId });
         browserDebug("verification.required", {
           tabId,
@@ -164,6 +186,47 @@ export class TurnToolRecovery {
     }
 
     return result;
+  }
+
+  private recordElementRead(
+    toolName: string,
+    tabId: string,
+    ref: string,
+    result: Extract<ToolResult, { ok: true }>,
+  ): ToolResult | undefined {
+    const reads =
+      this.elementReads.get(tabId) ?? new Map<string, ElementRead>();
+    this.elementReads.set(tabId, reads);
+    // A snapshot refresh can change the ID without changing the element ref.
+    const key = `${toolName}:${ref}`;
+    const output = Bun.hash(JSON.stringify(result.value));
+    const previous = reads.get(key);
+    if (previous?.output !== output) {
+      reads.set(key, { output, count: 1 });
+      return;
+    }
+
+    if (++previous.count < 3) return;
+    // Give the model a chance to act on the warning, even for batched calls.
+    if (
+      previous.count >= 5 &&
+      previous.warnedAt !== undefined &&
+      this.iteration > previous.warnedAt
+    ) {
+      return toolFailure(
+        "NO_PROGRESS_LIMIT",
+        `${toolName} keeps returning the same result for the same element`,
+        "Stopped because repeated reads did not advance the task.",
+      );
+    }
+    previous.warnedAt ??= this.iteration;
+    return toolFailure(
+      "NO_PROGRESS",
+      `${toolName} already returned this result for the same element`,
+      toolName === "getTextContent"
+        ? "Reading a link returns only its label. If it leads to the requested content and is authorized, click its current ref and take a fresh snapshot. Otherwise change strategy or report the blocker."
+        : "Use the existing result and take a different authorized step, or report the blocker.",
+    );
   }
 }
 
@@ -179,13 +242,6 @@ function fingerprint(args: unknown) {
     return { hash: Bun.hash(String(args)) };
   }
   try {
-    const canonical = JSON.stringify(parsed, (_, value: unknown) =>
-      value !== null && typeof value === "object" && !Array.isArray(value)
-        ? Object.fromEntries(
-            Object.entries(value).sort(([a], [b]) => a.localeCompare(b)),
-          )
-        : value,
-    );
     const tabId =
       parsed &&
       typeof parsed === "object" &&
@@ -193,7 +249,21 @@ function fingerprint(args: unknown) {
       typeof parsed.tabId === "string"
         ? parsed.tabId
         : undefined;
-    return { hash: Bun.hash(canonical ?? ""), tabId };
+    const ref =
+      parsed &&
+      typeof parsed === "object" &&
+      "ref" in parsed &&
+      typeof parsed.ref === "string"
+        ? parsed.ref
+        : undefined;
+    const canonical = JSON.stringify(parsed, (_, value: unknown) =>
+      value !== null && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(
+            Object.entries(value).sort(([a], [b]) => a.localeCompare(b)),
+          )
+        : value,
+    );
+    return { hash: Bun.hash(canonical ?? ""), tabId, ref };
   } catch {
     return { hash: Bun.hash("") };
   }
