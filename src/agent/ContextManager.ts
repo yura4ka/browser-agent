@@ -12,7 +12,7 @@ import {
   type ObservationState,
 } from "@/services/browser/evidence";
 import { completeBatches, projectBatches } from "./contextGroups";
-import type { ReadRecovery } from "./TurnToolRecovery";
+import type { TurnLoopRecovery } from "./TurnLoopRecovery";
 
 type Projection = {
   messages: CanonicalMessage[];
@@ -28,7 +28,7 @@ type Input = {
   activeTab?: string;
   checkpoint?: TaskCheckpoint;
   refreshRequired?: boolean;
-  readRecovery?: ReadRecovery;
+  loopRecovery?: TurnLoopRecovery["handoff"];
 };
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -79,7 +79,12 @@ export class ContextManager {
     const candidates = projectBatches(
       history,
       completeBatches(input.turnMessages.slice(1)),
-      { ...input, recoveryTab: input.readRecovery?.tabId },
+      {
+        ...input,
+        recoveryTabs: new Set(
+          input.loopRecovery?.flatMap(({ tabId }) => (tabId ? [tabId] : [])),
+        ),
+      },
     );
 
     const keep = new Map<number, CanonicalMessage[]>();
@@ -89,14 +94,28 @@ export class ContextManager {
     >();
     const notes: CanonicalMessage[] = [];
 
-    const addNote = (text: string) => {
+    const addNote = (text: string, required = false) => {
       const note = { role: "system", content: text } as const;
       const size = bytes(note) + 1;
-      if (size > room) return;
-      room -= size;
+      if (size > (required ? remainingRequest : room)) return false;
+      room = Math.max(0, room - size);
       remainingRequest -= size;
       notes.push(note);
+      return true;
     };
+
+    for (const { tabId, warning } of input.loopRecovery ?? []) {
+      if (
+        !addNote(
+          `Loop recovery${tabId ? ` on ${tabId}` : ""}: ${warning.message}. ${warning.hint} Blocked repeats are not executed. If you cannot make progress, report the blocker.`,
+          true,
+        )
+      ) {
+        return Result.fromCanonical(
+          "The request budget cannot fit the loop recovery guidance.",
+        );
+      }
+    }
 
     const active =
       input.activeTab && input.lookup(input.activeTab)
@@ -106,17 +125,6 @@ export class ContextManager {
     if (input.refreshRequired) {
       addNote(
         "An earlier action needs verification. Use a fresh unscoped getAriaSnapshot on the affected tab and verify the outcome before repeating the action.",
-      );
-    }
-
-    if (input.readRecovery) {
-      const { tabId, toolName } = input.readRecovery;
-      const nextRead =
-        toolName === "findElements"
-          ? "Do not repeat the query. On the affected tab you can try one different text, role, or scope in findElements; prefer the requested field label if the page is the right source."
-          : `${toolName} is unavailable during recovery.`;
-      addNote(
-        `Repeated reads on ${tabId} did not advance the task. ${nextRead} If the current page is the wrong source, use the current whole-page snapshot to choose an authorized link or backtrack via a visible link. If the snapshot is missing or stale, take a fresh getAriaSnapshot; if no safe next step is available, report the blocker.`,
       );
     }
 

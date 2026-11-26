@@ -509,27 +509,35 @@ describe("Agent", () => {
   });
 });
 
-test("stops the turn when repeated tool failures reach the retry limit", async () => {
+test.each([
+  false,
+  true,
+])("gives repeated tool failures a bounded recovery turn (recover: %s)", async (recover) => {
   const session = createSession();
   const toolName = "findElements";
-  const { providers, requests } = await createProviderManager(
-    [1, 2, 3, 4].map((i) => [
-      {
-        type: "message-complete",
-        message: assistantMessage("", [
-          { toolName, callId: `search-${i}`, args: { text: "active packet" } },
-        ]),
-      },
-    ]),
-  );
+  const search = (id: string, text = "active packet") => ({
+    toolName,
+    callId: `search-${id}`,
+    args: { text },
+  });
+  const step = (...calls: ReturnType<typeof search>[]): LLMStreamEvent[] => [
+    { type: "message-complete", message: assistantMessage("", calls) },
+  ];
+  const { providers, requests } = await createProviderManager([
+    step(search("1"), search("2"), search("3"), search("4")),
+    step(search("5"), ...(recover ? [search("field", "Release code")] : [])),
+    [{ type: "message-complete", message: assistantMessage("HRN-042") }],
+  ]);
   let executions = 0;
   const tools = new ToolManager().addTool(
     createTool({
       name: toolName,
       description: "Search the current page.",
       argsSchema: z.object({ text: z.string() }),
-      execute: async () => {
+      execute: async (_context, { text }) => {
         executions++;
+        if (text === "Release code")
+          return Result.Ok({ type: "text", content: "HRN-042" });
         return toolFailure(
           "BROWSER_ERROR",
           "search failed",
@@ -547,19 +555,26 @@ test("stops the turn when repeated tool failures reach the retry limit", async (
   );
 
   const error = "RETRY_LIMIT: repeated tool failure";
-  expect(executions).toBe(2);
-  expect(requests).toHaveLength(3);
+  expect(executions).toBe(recover ? 3 : 2);
+  expect(requests).toHaveLength(recover ? 3 : 2);
+  expect(JSON.stringify(requests[1]?.messages)).toContain(
+    "Get fresh evidence, change strategy, or ask the user.",
+  );
+  if (recover) {
+    expect(events.at(-1)).toEqual({ type: "done" });
+    return;
+  }
   expect(events.at(-1)).toEqual({ type: "error", error });
   expect(session.turns[0]).toMatchObject({ status: "failed", error });
   expect(session.turns[0]?.messages.at(-1)).toEqual({
     role: "tool",
-    toolCallId: "search-3",
+    toolCallId: "search-5",
     toolName,
     success: false,
     content: [
       {
         type: "text",
-        text: `${error} (Get fresh evidence, change strategy, or ask the user.)`,
+        text: "NO_PROGRESS: repeated tool failure (Get fresh evidence, change strategy, or ask the user.)",
       },
     ],
   });
@@ -629,8 +644,7 @@ test.each([
   } else {
     expect(events.at(-1)).toEqual({
       type: "error",
-      error:
-        "RETRY_LIMIT: selectOption arguments remained invalid after correction",
+      error: "RETRY_LIMIT: selectOption needs a corrected call",
     });
   }
 });
@@ -729,7 +743,7 @@ test.each([
   } else {
     expect(events.at(-1)).toEqual({
       type: "error",
-      error: "NO_PROGRESS_LIMIT: getTextContent was repeated during recovery",
+      error: expect.stringContaining("NO_PROGRESS_LIMIT: getTextContent"),
     });
     expect(session.turns[0]?.status).toBe("failed");
   }
@@ -796,7 +810,12 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
       message: assistantMessage("", [{ toolName, callId, args }]),
     },
   ];
-  const click = (request: ChatRequest, callId: string, label: string) => {
+  const click = (
+    request: ChatRequest,
+    callId: string,
+    label: string,
+    before?: NonNullable<AssistantMessage["toolCalls"]>[number],
+  ) => {
     for (const message of request.messages) {
       if (message.role !== "tool" || message.toolName !== "getAriaSnapshot")
         continue;
@@ -808,12 +827,25 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
       const link = lines.find(
         (line) => line.role === "link" && line.name === label,
       );
-      if (link)
-        return step("click", callId, {
-          tabId: header.tabId,
-          snapshotId: header.snapshotId,
-          ref: link.ref,
-        });
+      if (link) {
+        return [
+          {
+            type: "message-complete",
+            message: assistantMessage("", [
+              ...(before ? [before] : []),
+              {
+                toolName: "click",
+                callId,
+                args: {
+                  tabId: header.tabId,
+                  snapshotId: header.snapshotId,
+                  ref: link.ref,
+                },
+              },
+            ]),
+          },
+        ] satisfies LLMStreamEvent[];
+      }
     }
     throw new Error(`The current snapshot did not include ${label}`);
   };
@@ -862,11 +894,15 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
           );
           expect(JSON.stringify(request.messages)).toContain(goal);
           expect(JSON.stringify(request.messages)).toContain(
-            "try one different text, role, or scope in findElements",
+            "Use the current whole-page snapshot to follow a known authorized link",
           );
           return repeatDuringRecovery
             ? search("blocked-search")
-            : click(request, "back", "Back to workspace");
+            : click(request, "back", "Back to workspace", {
+                toolName: "findElements",
+                callId: "duplicate-before-link",
+                args: { tabId, text: " PROJECT   HERON " },
+              });
         },
         step("getAriaSnapshot", "workspace-return-view", { tabId }),
         (request) => {
@@ -915,15 +951,20 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
       );
       const turn = session.turns[0];
       if (repeatDuringRecovery) {
-        expect(turn.error).toContain(
-          "findElements was repeated during recovery",
-        );
+        expect(turn.error).toContain("NO_PROGRESS_LIMIT: findElements");
         expect(turn.status).toBe("failed");
         expect(visits).toEqual(["/", "/workspace", "/digest"]);
         expect(requests).toHaveLength(8);
         continue;
       }
       expect(events.at(-1)).toEqual({ type: "done" });
+      expect(
+        turn.messages.find(
+          (message) =>
+            message.role === "tool" &&
+            message.toolCallId === "duplicate-before-link",
+        ),
+      ).toMatchObject({ success: false });
       expect(turn.messages.at(-1)).toEqual(assistantMessage("HRN-042"));
       expect(turn.checkpoint?.pending).toEqual([]);
       expect(turn.checkpoint?.facts.map(({ action }) => action)).toEqual([
@@ -1047,6 +1088,7 @@ test.each([
       (request) => {
         expect(JSON.stringify(request.messages)).toContain("NO_PROGRESS:");
         return calls(
+          search("too-broad", "Append", snapshotId),
           search("refinement", refinement, snapshotId),
           ...(completes
             ? fields
@@ -1101,6 +1143,12 @@ test.each([
       ),
     );
     const turn = session.turns[0];
+    expect(
+      turn.messages.find(
+        (message) =>
+          message.role === "tool" && message.toolCallId === "too-broad",
+      ),
+    ).toMatchObject({ success: false });
     if (!completes) {
       expect(turn.status).toBe("failed");
       expect(turn.error).toContain("NO_PROGRESS_LIMIT");
@@ -1200,11 +1248,11 @@ test("retries a provider request limit without optional history or recovery perm
     user,
   ]);
   expect(JSON.stringify(requests[4].messages)).toContain("VERIFY_REQUIRED");
-  expect(requests[5].messages).toEqual(requests[3].messages);
+  expect(requests).toHaveLength(5);
   expect(attempts).toBe(1);
   expect(events.at(-1)).toMatchObject({
     type: "error",
-    error: expect.stringContaining("including attachments"),
+    error: expect.stringContaining("rejected the loop recovery context"),
   });
 });
 

@@ -20,7 +20,7 @@ type BrowserContext = {
   evidence: ReadonlyMap<ToolResultMessage, BrowserEvidence>;
   lookup: (tabId: string) => ObservationState | undefined;
   activeTab?: string;
-  recoveryTab?: string;
+  recoveryTabs?: ReadonlySet<string>;
 };
 
 const observations = new Set([
@@ -140,7 +140,7 @@ export function projectBatches(
       if (live && live.purpose !== "screenshot") {
         priority = Math.max(
           priority,
-          isRecoverySnapshot(live) && live.tabId === input.recoveryTab
+          isRecoverySnapshot(live) && input.recoveryTabs?.has(live.tabId)
             ? 5
             : "tabId" in live && live.tabId === input.activeTab
               ? 4
