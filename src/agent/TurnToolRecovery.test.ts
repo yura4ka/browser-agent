@@ -10,6 +10,89 @@ function code(result: ToolResult) {
     : undefined;
 }
 
+test("redirects duplicate tab opens to the original tab even after it navigates away", async () => {
+  const recovery = new TurnToolRecovery(() => ({ revision: 1 }));
+  const url = "https://example.test/";
+  let opens = 0;
+  const open = (args: unknown) =>
+    recovery.execute({ toolName: "newTab", callId: "open", args }, async () => {
+      opens++;
+      return {
+        ...Result.Ok([]),
+        evidence: {
+          purpose: "navigation",
+          tabId: "tab-original",
+          revision: 1,
+          destination: url,
+        },
+      };
+    });
+
+  expect((await open({ url })).ok).toBe(true);
+  await recovery.execute(
+    {
+      toolName: "click",
+      callId: "click",
+      args: { tabId: "tab-original", ref: "e7", snapshotId: "s1" },
+    },
+    async () => ({
+      ...Result.Ok([]),
+      evidence: {
+        purpose: "navigation",
+        tabId: "tab-original",
+        revision: 1,
+        destination: `${url}packet`,
+      },
+    }),
+  );
+
+  const redirect = await open('{"url":"https://example.test"}');
+  expect(code(redirect)).toBe("NO_PROGRESS");
+  if (!redirect.ok)
+    expect(redirect.error.hint).toContain(
+      'getAriaSnapshot({"tabId":"tab-original"})',
+    );
+  expect(code(await open({ url }))).toBe("NO_PROGRESS_LIMIT");
+  expect(opens).toBe(1);
+});
+
+test("allows other URLs, intentional copies, and replacement of unavailable tabs", async () => {
+  const live = new Set<string>();
+  const recovery = new TurnToolRecovery((tabId) =>
+    live.has(tabId) ? { revision: 1 } : undefined,
+  );
+  const url = "https://example.test/";
+  let opens = 0;
+  const open = (destination: string, separateCopy?: boolean) =>
+    recovery.execute(
+      {
+        toolName: "newTab",
+        callId: "open",
+        args: { url: destination, separateCopy },
+      },
+      async () => {
+        const tabId = `tab-${++opens}`;
+        live.add(tabId);
+        return {
+          ...Result.Ok([]),
+          evidence: { purpose: "navigation", tabId, revision: 1, destination },
+        };
+      },
+    );
+
+  expect((await open(url)).ok).toBe(true);
+  expect((await open(`${url}reference`)).ok).toBe(true);
+  expect((await open(url, true)).ok).toBe(true);
+  live.delete("tab-3");
+  const redirect = await open(url);
+  expect(code(redirect)).toBe("NO_PROGRESS");
+  if (!redirect.ok) expect(redirect.error.hint).toContain("tab-1");
+
+  live.delete("tab-1");
+  expect((await open(url)).ok).toBe(true);
+  expect(opens).toBe(4);
+});
+
 test("permits one identical retry on unchanged evidence and treats JSON key order as equivalent", async () => {
   let revision = 1;
   let attempts = 0;

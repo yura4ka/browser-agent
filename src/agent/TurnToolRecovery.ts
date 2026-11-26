@@ -5,6 +5,7 @@ import {
   isRecoverySnapshot,
   type ObservationState,
 } from "@/services/browser/evidence";
+import { newTabTool } from "@/tools/tools/browser/newTabTool";
 import type { ToolResult } from "@/tools/types";
 import { isBrowserMutation } from "./browserCalls";
 
@@ -35,6 +36,10 @@ export class TurnToolRecovery {
   >();
   private readonly verify = new Map<string, Verification>();
   private readonly reads = new Map<string, Map<string, ReadProgress>>();
+  private readonly openedTabs = new Map<
+    string,
+    { tabId: string; redirected: boolean }[]
+  >();
   private iteration = 0;
   private readRecovery?: ReadRecovery;
 
@@ -100,7 +105,7 @@ export class TurnToolRecovery {
   ): Promise<ToolResult> {
     const elementRead =
       call.toolName === "getTextContent" || call.toolName === "inspectElement";
-    const { hash, tabId, ref } = fingerprint(call.args);
+    const { hash, tabId, ref, parsed } = fingerprint(call.args);
     const key = `${call.toolName}:${hash}`;
 
     const mutation = isBrowserMutation(call.toolName);
@@ -128,6 +133,25 @@ export class TurnToolRecovery {
       );
     }
 
+    const newTabArgs =
+      call.toolName === "newTab"
+        ? newTabTool.argsSchema.safeParse(parsed).data
+        : undefined;
+    const entryUrl = newTabArgs ? new URL(newTabArgs.url).href : undefined;
+    const opened = entryUrl ? this.openedTabs.get(entryUrl) : undefined;
+    if (opened && !newTabArgs?.separateCopy) {
+      const existing = opened.findLast(({ tabId }) => this.getEvidence(tabId));
+      if (existing) {
+        const kind = existing.redirected ? "NO_PROGRESS_LIMIT" : "NO_PROGRESS";
+        existing.redirected = true;
+        return toolFailure(
+          kind,
+          `no tab opened; ${existing.tabId} was already opened for this URL`,
+          `Resume on the existing tab with getAriaSnapshot(${JSON.stringify({ tabId: existing.tabId })}).`,
+        );
+      }
+    }
+
     const previous = this.failures.get(key);
 
     const unchanged =
@@ -147,6 +171,11 @@ export class TurnToolRecovery {
 
     if (result.ok) {
       this.failures.delete(key);
+      if (entryUrl && result.evidence?.purpose === "navigation") {
+        const tabs = opened ?? [];
+        tabs.push({ tabId: result.evidence.tabId, redirected: false });
+        this.openedTabs.set(entryUrl, tabs);
+      }
       if (tabId && mutation) {
         this.reads.delete(tabId);
         if (this.readRecovery?.tabId === tabId) this.readRecovery = undefined;
@@ -348,7 +377,7 @@ function fingerprint(args: unknown) {
           )
         : value,
     );
-    return { hash: Bun.hash(canonical ?? ""), tabId, ref };
+    return { hash: Bun.hash(canonical ?? ""), tabId, ref, parsed };
   } catch {
     return { hash: Bun.hash("") };
   }
