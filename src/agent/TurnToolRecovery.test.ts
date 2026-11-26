@@ -10,6 +10,77 @@ function code(result: ToolResult) {
     : undefined;
 }
 
+test("stops scrolling through unchanged snapshots even when snapshot IDs and wheel deltas change", async () => {
+  const tabId = "tab-test";
+  let revision = 0;
+  let wheels = 0;
+  const recovery = new TurnToolRecovery(() => ({ revision }));
+  const scroll = (y: number) =>
+    recovery.execute(
+      { toolName: "scroll", callId: "wheel", args: { tabId, y } },
+      async () => {
+        wheels++;
+        return Result.Ok([]);
+      },
+    );
+  const snapshot = (signature: bigint) =>
+    recovery.execute(
+      { toolName: "getAriaSnapshot", callId: "snapshot", args: { tabId } },
+      async () => ({
+        ...Result.Ok([]),
+        evidence: {
+          purpose: "snapshot",
+          tabId,
+          revision: ++revision,
+          snapshotId: `snapshot-${revision}`,
+          generation: "fresh",
+          wholePage: true,
+          documentUrl: "https://example.test/brief",
+          signature,
+        },
+      }),
+    );
+
+  await snapshot(1n);
+  expect((await scroll(5000)).ok).toBe(true);
+  await snapshot(1n);
+  expect((await scroll(2000)).ok).toBe(true);
+  await snapshot(1n);
+  const blocked = await scroll(1000);
+  expect(code(blocked)).toBe("NO_PROGRESS");
+  if (!blocked.ok) expect(blocked.error.hint).toContain("findElements");
+  expect(code(await scroll(100))).toBe("NO_PROGRESS_LIMIT");
+  expect(wheels).toBe(2);
+
+  await snapshot(2n);
+  expect((await scroll(100)).ok).toBe(true);
+});
+
+test("changed viewport evidence permits continued scrolling for visual tasks", async () => {
+  const tabId = "tab-test";
+  const recovery = new TurnToolRecovery(() => ({ revision: 0 }));
+
+  for (let position = 0; position < 5; position++) {
+    await recovery.execute(
+      { toolName: "screenshot", callId: "capture", args: { tabId } },
+      async () => ({
+        ...Result.Ok([]),
+        evidence: {
+          purpose: "screenshot",
+          tabId,
+          revision: 0,
+          viewportSignature: BigInt(position),
+        },
+      }),
+    );
+    const result = await recovery.execute(
+      { toolName: "scroll", callId: "wheel", args: { tabId, y: 300 } },
+      async () => Result.Ok([]),
+    );
+    expect(result.ok).toBe(true);
+  }
+});
+
 test("redirects duplicate tab opens to the original tab even after it navigates away", async () => {
   const recovery = new TurnToolRecovery(() => ({ revision: 1 }));
   const url = "https://example.test/";

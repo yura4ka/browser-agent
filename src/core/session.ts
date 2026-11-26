@@ -20,6 +20,7 @@ export const agentTurnSchema = z.strictObject({
   endTime: z.string(),
   status: agentTurnStatusSchema,
   error: z.string().optional(),
+  finishReason: z.string().optional(),
   provider: z.strictObject({
     id: z.string(),
     displayName: z.string(),

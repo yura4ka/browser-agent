@@ -220,7 +220,8 @@ export async function readVisibleText(handle: ElementHandle) {
   if (!value || value.truncated === undefined || value.text === undefined)
     return null;
 
-  const notice = "\n[truncated; read a narrower element]";
+  const notice =
+    "\n[truncated; use findElements to locate a smaller element, then read its ref with getTextContent]";
   const text = value.text.replace(/\s+/g, " ");
 
   if (!value.truncated && utf8Length(text) <= 2048) return text;

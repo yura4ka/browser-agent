@@ -24,6 +24,12 @@ type ReadProgress = {
   warnedAt?: number;
 };
 
+type ScrollProgress = {
+  attempts: number;
+  snapshot?: string;
+  viewport?: bigint;
+};
+
 export type ReadRecovery = {
   tabId: string;
   toolName: "findElements" | "getTextContent";
@@ -36,6 +42,7 @@ export class TurnToolRecovery {
   >();
   private readonly verify = new Map<string, Verification>();
   private readonly reads = new Map<string, Map<string, ReadProgress>>();
+  private readonly scrolls = new Map<string, ScrollProgress>();
   private readonly openedTabs = new Map<
     string,
     { tabId: string; redirected: boolean }[]
@@ -152,6 +159,18 @@ export class TurnToolRecovery {
       }
     }
 
+    if (tabId && call.toolName === "scroll") {
+      const progress = this.scrolls.get(tabId) ?? { attempts: 0 };
+      this.scrolls.set(tabId, progress);
+      const attempts = ++progress.attempts;
+      if (attempts >= 3)
+        return toolFailure(
+          attempts === 3 ? "NO_PROGRESS" : "NO_PROGRESS_LIMIT",
+          "repeated scroll without new page evidence",
+          "Use findElements with a section title or field label. If retrieving content that loads on scroll, check for a changed snapshot or viewport first. Otherwise report the blocker.",
+        );
+    }
+
     const previous = this.failures.get(key);
 
     const unchanged =
@@ -179,6 +198,8 @@ export class TurnToolRecovery {
       if (tabId && mutation) {
         this.reads.delete(tabId);
         if (this.readRecovery?.tabId === tabId) this.readRecovery = undefined;
+        if (call.toolName !== "scroll" && call.toolName !== "scrollIntoView")
+          this.scrolls.delete(tabId);
       }
       if (elementRead && tabId && ref !== undefined) {
         const noProgress = this.recordElementRead(
@@ -195,6 +216,28 @@ export class TurnToolRecovery {
           ? this.verify.get(tabId)
           : undefined;
 
+      const observation = result.evidence;
+      if (observation && isRecoverySnapshot(observation)) {
+        if (observation.signature !== undefined)
+          this.recordScrollEvidence(
+            observation.tabId,
+            "snapshot",
+            JSON.stringify([
+              observation.documentUrl,
+              observation.signature.toString(),
+            ]),
+          );
+      } else if (
+        observation?.purpose === "screenshot" &&
+        observation.viewportSignature !== undefined
+      ) {
+        this.recordScrollEvidence(
+          observation.tabId,
+          "viewport",
+          observation.viewportSignature,
+        );
+      }
+
       if (pending && result.evidence && isRecoverySnapshot(result.evidence)) {
         const { tabId: observedTab, snapshotId } = result.evidence;
         if (observedTab === tabId && snapshotId !== pending.blockedAt) {
@@ -209,7 +252,6 @@ export class TurnToolRecovery {
         }
       }
 
-      const observation = result.evidence;
       if (
         (observation?.purpose === "search" ||
           observation?.purpose === "snapshot") &&
@@ -283,6 +325,18 @@ export class TurnToolRecovery {
     }
 
     return result;
+  }
+
+  private recordScrollEvidence<K extends "snapshot" | "viewport">(
+    tabId: string,
+    source: K,
+    signature: NonNullable<ScrollProgress[K]>,
+  ) {
+    const progress = this.scrolls.get(tabId) ?? { attempts: 0 };
+    if (progress[source] !== undefined && progress[source] !== signature)
+      progress.attempts = 0;
+    progress[source] = signature;
+    this.scrolls.set(tabId, progress);
   }
 
   private recordElementRead(

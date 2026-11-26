@@ -373,6 +373,9 @@ export class BrowserService {
           tabId: tab.id,
           revision,
           snapshotId,
+          ...(!fullPage && !clip
+            ? { viewportSignature: Bun.hash(result.value) }
+            : {}),
         });
 
       return result.ok

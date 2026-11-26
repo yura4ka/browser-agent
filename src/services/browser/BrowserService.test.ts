@@ -34,13 +34,19 @@ function failure(result: Result<unknown>) {
 function observation(result: Result<string>) {
   const text = value(result);
   const [header, ...lines] = text.split("\n").map((line) => JSON.parse(line));
-  const entries: { role: string; ref?: string; name?: string }[] = lines;
+  const entries: {
+    role: string;
+    ref?: string;
+    name?: string;
+    next?: string;
+  }[] = lines;
   return {
     text,
     snapshotId: header.snapshotId as string,
     generation: header.generation,
     status: header.status,
     truncated: header.truncated,
+    next: header.next as string | undefined,
     entries,
     byName: (name: string) => {
       const ref = entries.find((entry) => entry.name === name)?.ref;
@@ -474,9 +480,18 @@ describe("browser ref contract", () => {
       await browser.getAriaSnapshot(first, { tabId }),
     );
     expect(overview.truncated).toBe(true);
+    expect(overview.next).toContain("Output limit reached.");
+    expect(overview.next).not.toContain("Capture limit");
     expect(overview.entries.length).toBeLessThanOrEqual(110);
     expect(Buffer.byteLength(overview.text)).toBeLessThanOrEqual(7200);
     expect(overview.text).not.toContain("Entry 159");
+    const broad = observation(
+      await browser.findElements(first, { tabId, role: "button" }),
+    );
+    expect(broad.truncated).toBe(true);
+    expect(broad.next).toContain("Read a relevant match with getTextContent");
+    expect(broad.next).toContain("narrow by text, role, or container");
+    expect(broad.next).not.toContain("Capture limit");
     const last = observation(
       await browser.findElements(first, { tabId, text: "Entry 159" }),
     );
@@ -500,6 +515,188 @@ describe("browser ref contract", () => {
       ),
     ).toBe("STALE_REF");
     await page.close();
+  });
+
+  test("distinguishes an incomplete capture from a shortened result", async () => {
+    const { page, tabId } = await fixture(`
+      <main><button>Captured target</button>
+      ${"<button>Filler</button>".repeat(650)}
+      <button>Uncaptured target</button></main>`);
+    try {
+      const overview = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      expect(overview.truncated).toBe(true);
+      expect(overview.next).toContain("Capture limit reached");
+      expect(overview.next).toContain("Output limit reached");
+      expect(Buffer.byteLength(overview.text)).toBeLessThanOrEqual(7200);
+
+      const captured = observation(
+        await browser.findElements(first, {
+          tabId,
+          text: "Captured target",
+          role: "button",
+        }),
+      );
+      expect(captured.status).toBe("MATCH");
+      expect(captured.truncated).toBe(true);
+      expect(captured.next).toContain("uncaptured entries cannot be searched");
+      expect(captured.next).not.toContain("Output limit");
+
+      const missing = await browser.findElements(first, {
+        tabId,
+        text: "Uncaptured target",
+      });
+      expect(failure(missing)).toBe("NO_MATCH");
+      if (missing.ok)
+        throw new Error("Expected uncaptured target to be missing");
+      expect(missing.error.hint).toContain("Capture limit reached");
+      expect(missing.error.hint).not.toContain("refresh");
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("reads exact active appendix values beyond the overview without scrolling", async () => {
+    const { page, tabId } = await fixture(`
+      <main>
+        <aside><p>See Appendix R-3 for incident SY-2209.</p></aside>
+        <p>Superseded plan: Thursday 13:05 UTC, 20.2 psi, and Lena Ort.</p>
+        ${Array.from({ length: 130 }, (_, i) => `<p>Maintenance note ${i}</p>`).join("")}
+        <section id="active-incident">
+          <h2>Active Incident Appendix - Appendix R-3</h2>
+          <p>Status: active for incident SY-2209.</p>
+          <p>The harbor inspection window is <strong>Friday 08:45 UTC</strong>.</p>
+          <p>The active sensor threshold is <strong>22.5 psi</strong>.</p>
+          <p>The assigned backup operator is <strong>Mara Vale</strong>.</p>
+        </section>
+      </main>`);
+    try {
+      const appendix = page.locator("#active-incident");
+      expect(
+        await appendix.evaluate(
+          (node) => node.getBoundingClientRect().top > innerHeight,
+        ),
+      ).toBe(true);
+      const overview = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      expect(overview.truncated).toBe(true);
+      expect(overview.text).toContain("findElements");
+      expect(overview.text).not.toContain("Active Incident Appendix");
+
+      const { snapshotId } = overview;
+      const broad = observation(
+        await browser.findElements(first, {
+          tabId,
+          snapshotId,
+          text: "Appendix R-3",
+        }),
+      );
+      expect(broad.status).toBe("AMBIGUOUS_TARGET");
+      expect(
+        broad.entries.find(({ role }) => role === "paragraph")?.next,
+      ).toBeUndefined();
+      expect(
+        broad.entries.find(({ role }) => role === "heading")?.next,
+      ).toContain("requested field label as text and omit scopeRef");
+
+      const heading = observation(
+        await browser.findElements(first, {
+          tabId,
+          snapshotId,
+          role: "heading",
+          text: "Appendix R-3",
+        }),
+      );
+      expect(heading.status).toBe("MATCH");
+      const headingRef = heading.byName(
+        "Active Incident Appendix - Appendix R-3",
+      );
+      expect(heading.entries[0]?.next).toContain(
+        "not the content that follows it",
+      );
+
+      const scopedMiss = await browser.findElements(first, {
+        tabId,
+        snapshotId,
+        scopeRef: headingRef,
+        role: "paragraph",
+      });
+      expect(failure(scopedMiss)).toBe("NO_MATCH");
+      if (scopedMiss.ok)
+        throw new Error("Expected heading-scoped search to miss");
+      expect(scopedMiss.error.hint).toBe(heading.entries[0]?.next);
+
+      const plainParagraph = observation(
+        await browser.findElements(first, {
+          tabId,
+          snapshotId,
+          role: "paragraph",
+          text: "Maintenance note 129",
+        }),
+      );
+      expect(plainParagraph.status).toBe("MATCH");
+      expect(plainParagraph.entries[0]?.next).toBeUndefined();
+
+      for (const [label, expected] of [
+        ["harbor inspection window", "Friday 08:45 UTC"],
+        ["sensor threshold", "22.5 psi"],
+        ["backup operator", "Mara Vale"],
+      ] as const) {
+        const found = observation(
+          await browser.findElements(first, {
+            tabId,
+            snapshotId,
+            role: "paragraph",
+            text: label,
+          }),
+        );
+        expect(found.status).toBe("MATCH");
+        const scopeRef = found.entries[0]?.ref;
+        if (!scopeRef) throw new Error(`No paragraph for ${label}`);
+        const readTarget = { tabId, snapshotId, ref: scopeRef };
+        expect(found.entries[0]?.next).toContain(
+          `getTextContent(${JSON.stringify(readTarget)})`,
+        );
+        expect(
+          value(await browser.getTextContent(first, readTarget)),
+        ).toContain(expected);
+        const field = observation(
+          await browser.getAriaSnapshot(first, { tabId, snapshotId, scopeRef }),
+        );
+        const ref = field.entries.find(({ role }) => role === "strong")?.ref;
+        if (!ref) throw new Error(`No value for ${label}`);
+        expect(
+          value(
+            await browser.getTextContent(first, { tabId, snapshotId, ref }),
+          ),
+        ).toBe(expected);
+      }
+      expect(await page.evaluate(() => scrollY)).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("scroll tool rejects zero deltas and forwards both axes", async () => {
+    const { page, tabId } = await fixture(
+      `<main style="height: 3000px; width: 3000px">Scrollable page</main>`,
+    );
+    try {
+      const manager = createBrowserToolManager();
+      const scroll = (deltas: { x?: number; y?: number }) =>
+        manager.execute(
+          { browser, session: first },
+          { toolName: "scroll", callId: "wheel", args: { tabId, ...deltas } },
+        );
+      expect(failure(await scroll({}))).toBe("INVALID_ARGS");
+      expect(failure(await scroll({ x: 0, y: 0 }))).toBe("INVALID_ARGS");
+      expect((await scroll({ x: 120, y: 480 })).ok).toBe(true);
+      await page.waitForFunction(() => scrollX > 0 && scrollY > 0);
+    } finally {
+      await page.close();
+    }
   });
 
   test("recapturing a scope cut off by the retained tree issues a new generation", async () => {
@@ -621,7 +818,9 @@ describe("browser ref contract", () => {
     for (const part of [details, password, text, long]) {
       expect(Buffer.byteLength(part)).toBeLessThanOrEqual(2048);
     }
-    expect(long).toContain("[truncated");
+    expect(long).toContain(
+      "[truncated; use findElements to locate a smaller element, then read its ref with getTextContent]",
+    );
     expect(long).not.toContain("\uFFFD");
     expect(
       `${view.text}\n${details}\n${password}\n${text}\n${long}`,

@@ -31,6 +31,7 @@ export class OpenRouterTransport extends EventStreamAdapter {
   }) {
     let streamClosed = false;
     let usage: LLMUsage | undefined;
+    let finishReason: string | undefined;
     const messageBuilder = new OpenRouterMessageBuilder();
 
     const finalize = () => {
@@ -41,6 +42,7 @@ export class OpenRouterTransport extends EventStreamAdapter {
         message: messageBuilder.finalize(),
       };
       if (usage) event.usage = usage;
+      if (finishReason !== undefined) event.finishReason = finishReason;
       options.enqueue(event);
     };
 
@@ -97,7 +99,7 @@ export class OpenRouterTransport extends EventStreamAdapter {
           }
         }
 
-        messageBuilder.applyChunk(chunk);
+        finishReason = messageBuilder.applyChunk(chunk) ?? finishReason;
       },
       onComment: (comment) => {
         if (streamClosed) return;
@@ -136,6 +138,7 @@ export class OpenRouterTransport extends EventStreamAdapter {
         },
         body: JSON.stringify({
           model: request.modelId,
+          provider: { only: ["modal"] },
           messages: request.messages.map((message, index) =>
             this.mapMessage(message, {
               cacheSystemPrompt: this.shouldCacheSystemPrompt(

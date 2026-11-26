@@ -328,6 +328,66 @@ describe("Agent", () => {
     ]);
   });
 
+  test.each([
+    "",
+    " \n\t",
+  ])("fails a blank final reply (%j) after a successful tool call", async (text) => {
+    const session = createSession();
+    const tools = new ToolManager().addTool(
+      createTool({
+        name: "fixture",
+        description: "Returns a verified value.",
+        argsSchema: z.object({}),
+        execute: async () =>
+          Result.Ok({ type: "text", content: "Verified value" }),
+      }),
+    );
+    const { providers, requests } = await createProviderManager([
+      [
+        {
+          type: "message-complete",
+          message: assistantMessage("", [
+            { callId: "call-1", toolName: "fixture", args: "{}" },
+          ]),
+          finishReason: "tool_calls",
+        },
+      ],
+      [
+        {
+          type: "message-complete",
+          message: assistantMessage(text),
+          finishReason: "stop",
+        },
+      ],
+    ]);
+
+    const events = await collectEvents(
+      createAgent(providers, tools).runTurn(
+        { session, config },
+        userMessage("Find the value"),
+      ),
+    );
+
+    const error = "The provider returned an empty final reply.";
+    expect(events.map(({ type }) => type)).toEqual([
+      "tool-call",
+      "tool-result",
+      "error",
+    ]);
+    expect(events.at(-1)).toEqual({ type: "error", error });
+    expect(requests).toHaveLength(2);
+    expect(session.turns[0]).toMatchObject({
+      status: "failed",
+      error,
+      finishReason: "stop",
+    });
+    expect(session.turns[0]?.messages.at(-2)).toMatchObject({
+      role: "tool",
+      success: true,
+      content: [{ type: "text", text: "Verified value" }],
+    });
+  });
+
   test("reports a missing selected model error", async () => {
     const session = createSession();
     const agent = createAgent(new ProviderManager());
@@ -445,6 +505,62 @@ describe("Agent", () => {
         },
       ],
     });
+  });
+});
+
+test("stops the turn when repeated tool failures reach the retry limit", async () => {
+  const session = createSession();
+  const toolName = "findElements";
+  const { providers, requests } = await createProviderManager(
+    [1, 2, 3, 4].map((i) => [
+      {
+        type: "message-complete",
+        message: assistantMessage("", [
+          { toolName, callId: `search-${i}`, args: { text: "active packet" } },
+        ]),
+      },
+    ]),
+  );
+  let executions = 0;
+  const tools = new ToolManager().addTool(
+    createTool({
+      name: toolName,
+      description: "Search the current page.",
+      argsSchema: z.object({ text: z.string() }),
+      execute: async () => {
+        executions++;
+        return toolFailure(
+          "BROWSER_ERROR",
+          "search failed",
+          "Try a different read.",
+        );
+      },
+    }),
+  );
+
+  const events = await collectEvents(
+    createAgent(providers, tools).runTurn(
+      { session, config },
+      userMessage("Find the active packet"),
+    ),
+  );
+
+  const error = "RETRY_LIMIT: repeated tool failure";
+  expect(executions).toBe(2);
+  expect(requests).toHaveLength(3);
+  expect(events.at(-1)).toEqual({ type: "error", error });
+  expect(session.turns[0]).toMatchObject({ status: "failed", error });
+  expect(session.turns[0]?.messages.at(-1)).toEqual({
+    role: "tool",
+    toolCallId: "search-3",
+    toolName,
+    success: false,
+    content: [
+      {
+        type: "text",
+        text: `${error} (Get fresh evidence, change strategy, or ask the user.)`,
+      },
+    ],
   });
 });
 

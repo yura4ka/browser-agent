@@ -213,7 +213,7 @@ describe("OpenRouterTransport", () => {
     }
   });
 
-  test("maps final OpenRouter usage chunk", async () => {
+  test("keeps the OpenRouter finish reason across the final usage chunk", async () => {
     const originalFetch = globalThis.fetch;
 
     globalThis.fetch = (async (_input, _init) => {
@@ -255,6 +255,7 @@ describe("OpenRouterTransport", () => {
             outputTokens: 4,
             totalTokens: 14,
           },
+          finishReason: "stop",
         },
       ]);
     } finally {

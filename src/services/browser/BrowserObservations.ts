@@ -8,6 +8,8 @@ import type { ElementSearch } from "./types";
 
 const storedNodeLimit = 600;
 const storedDepthLimit = 40;
+const headingScopeHint =
+  "A heading ref scopes to the heading itself, not the content that follows it. To find a value there, use findElements on this snapshot with the requested field label as text and omit scopeRef.";
 
 const ariaNode = z.object({
   role: z.string().max(40),
@@ -414,10 +416,27 @@ export function renderObservation(
     generation,
     ...(scope ? { scopeRef: scope.entry.ref } : {}),
   };
-  const entries: string[] = [];
+  const entries: { line: string; evidence: string }[] = [];
   const shown: Node[] = [];
-  let truncated = scope ? scope.partial : observation.partial;
-  let used = utf8Length(JSON.stringify(header)) + 200;
+  const captureLimited = scope ? scope.partial : observation.partial;
+  const captureNotice =
+    "Capture limit reached; uncaptured entries cannot be searched.";
+  const outputHint = search
+    ? "Read a relevant match with getTextContent, or narrow by text, role, or container."
+    : "Use findElements on this snapshot by field label or role, or scope to a relevant container. Do not scroll to recover omitted entries.";
+  const outputNotice = `Output limit reached. ${outputHint}`;
+  let outputLimited = false;
+  let used =
+    utf8Length(
+      JSON.stringify({
+        ...header,
+        ...(search ? { status: "AMBIGUOUS_TARGET" } : {}),
+        truncated: true,
+        next: captureLimited
+          ? `${captureNotice} ${outputNotice}`
+          : outputNotice,
+      }),
+    ) + 1;
 
   for (const { node, depth } of walk(roots, maxDepth, !search, scope)) {
     const { state, ...entry } = node.entry;
@@ -434,36 +453,56 @@ export function renderObservation(
       continue;
 
     if (!search && node.children.length && depth + 1 >= maxDepth)
-      truncated = true;
+      outputLimited = true;
 
     const under = search ? searchContext(node) : [];
-    const line =
-      (search ? "" : "  ".repeat(depth)) +
-      JSON.stringify({
-        ...entry,
-        ...(Object.keys(state).length ? { state } : {}),
-        ...(under.length ? { under } : {}),
-      });
+    const row = {
+      ...entry,
+      ...(Object.keys(state).length ? { state } : {}),
+      ...(under.length ? { under } : {}),
+    };
+    const evidence = (search ? "" : "  ".repeat(depth)) + JSON.stringify(row);
+    let next: string | undefined;
+    if (search && entry.role === "heading") {
+      next = headingScopeHint;
+    } else if (
+      search &&
+      entry.role === "paragraph" &&
+      entry.ref &&
+      node.children.length
+    ) {
+      next = `This match has inline content not shown here. If it is relevant, read it with getTextContent(${JSON.stringify({ tabId, snapshotId: observation.id, ref: entry.ref })}).`;
+    }
+    const line = next ? JSON.stringify({ ...row, next }) : evidence;
 
     const size = utf8Length(line) + 1;
 
     if (entries.length >= limit || used + size > bytes) {
-      truncated = true;
+      outputLimited = true;
       break;
     }
 
     used += size;
-    entries.push(line);
+    entries.push({ line, evidence });
     shown.push(node);
   }
 
   if (search && !entries.length) {
+    if (scope?.entry.role === "heading") {
+      return toolFailure(
+        "NO_MATCH",
+        "text/role in this observation",
+        headingScopeHint,
+      );
+    }
     return toolFailure(
       "NO_MATCH",
       "text/role in this observation",
-      truncated
-        ? "The view is incomplete. Scope to a relevant returned container or refresh and try a narrower area."
-        : "This search does not look behind links. Use the current snapshot to follow a relevant authorized link or change the search; refresh only if the page may have changed.",
+      captureLimited
+        ? `${captureNotice} Follow a relevant authorized route to the content or report what you could not verify.`
+        : outputLimited
+          ? "Output limit reached. Narrow the text, role, or container scope."
+          : "This search does not look behind links. Use the current snapshot to follow a relevant authorized link or change the search; refresh only if the page may have changed.",
     );
   }
 
@@ -471,27 +510,32 @@ export function renderObservation(
     if (node.entry.ref) observation.issued.set(node.entry.ref, node);
   }
 
+  const truncated = captureLimited || outputLimited;
+  const next = captureLimited
+    ? outputLimited
+      ? `${captureNotice} ${outputNotice}`
+      : `${captureNotice} Use captured matches if relevant; otherwise report what you could not verify.`
+    : outputLimited
+      ? outputNotice
+      : search && entries.length > 1
+        ? "Choose a candidate only when context distinguishes it."
+        : undefined;
+
   return Result.Ok({
     // Snapshot IDs, generation, and query arguments do not change the evidence.
-    signature: Bun.hash(JSON.stringify([truncated, entries])),
+    signature: Bun.hash(
+      JSON.stringify([truncated, entries.map(({ evidence }) => evidence)]),
+    ),
     content: [
       JSON.stringify({
         ...header,
         ...(search
           ? { status: entries.length > 1 ? "AMBIGUOUS_TARGET" : "MATCH" }
           : {}),
-        ...(truncated
-          ? {
-              truncated: true,
-              next: search
-                ? "Narrow the text, role, or container scope."
-                : "Search by text or role, or scope to a relevant returned container.",
-            }
-          : search && entries.length > 1
-            ? { next: "Choose a candidate only when context distinguishes it." }
-            : {}),
+        ...(truncated ? { truncated: true } : {}),
+        ...(next ? { next } : {}),
       }),
-      ...entries,
+      ...entries.map(({ line }) => line),
     ].join("\n"),
   });
 }

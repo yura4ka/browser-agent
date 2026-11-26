@@ -70,7 +70,11 @@ export class Agent {
 
     const evidence = new Map<ToolResultMessage, BrowserEvidence>();
 
-    const finish = (status: AgentTurnStatus, error?: string) =>
+    const finish = (
+      status: AgentTurnStatus,
+      error?: string,
+      finishReason?: string,
+    ) =>
       this.appendTurn(
         deps.session,
         selected,
@@ -79,6 +83,7 @@ export class Agent {
         status,
         error,
         checkpoint.snapshot(),
+        finishReason,
       );
 
     try {
@@ -156,7 +161,11 @@ export class Agent {
           return;
         }
 
-        const { message: assistantMessage, usage } = assistantResult.value;
+        const {
+          message: assistantMessage,
+          usage,
+          finishReason,
+        } = assistantResult.value;
         recovery.startIteration(recoverySnapshots);
         if (usage) {
           this.addUsage(deps.session, usage);
@@ -166,7 +175,17 @@ export class Agent {
 
         const toolCalls = assistantMessage.toolCalls ?? [];
         if (toolCalls.length === 0) {
-          finish("completed");
+          const hasContent = assistantMessage.content.some(
+            (part) => part.type === "image" || part.text.trim().length > 0,
+          );
+          if (!hasContent) {
+            const error = "The provider returned an empty final reply.";
+            finish("failed", error, finishReason);
+            yield { type: "error", error };
+            return;
+          }
+
+          finish("completed", undefined, finishReason);
           yield { type: "done" };
           return;
         }
@@ -229,7 +248,8 @@ export class Agent {
           if (
             !toolResult.ok &&
             toolResult.error instanceof ToolFailure &&
-            toolResult.error.kind === "NO_PROGRESS_LIMIT"
+            (toolResult.error.kind === "NO_PROGRESS_LIMIT" ||
+              toolResult.error.kind === "RETRY_LIMIT")
           ) {
             const error = toolResult.error.message;
             finish("failed", error);
@@ -280,7 +300,7 @@ export class Agent {
   ): AsyncGenerator<
     AgentEvent,
     Result<
-      { message: AssistantMessage; usage?: LLMUsage },
+      { message: AssistantMessage; usage?: LLMUsage; finishReason?: string },
       CanonicalError | RequestLimitError
     >,
     unknown
@@ -310,11 +330,8 @@ export class Agent {
       }
 
       if (event.type === "message-complete") {
-        if (event.usage) {
-          return Result.Ok({ message: event.message, usage: event.usage });
-        }
-
-        return Result.Ok({ message: event.message });
+        const { message, usage, finishReason } = event;
+        return Result.Ok({ message, usage, finishReason });
       }
 
       if (event.type === "error") {
@@ -351,12 +368,14 @@ export class Agent {
     status: AgentTurnStatus,
     error?: string,
     checkpoint?: TaskCheckpoint,
+    finishReason?: string,
   ): void {
     session.turns.push({
       startTime,
       endTime: new Date().toISOString(),
       status,
       ...(error ? { error } : {}),
+      ...(finishReason !== undefined ? { finishReason } : {}),
       ...(checkpoint ? { checkpoint } : {}),
       provider: {
         id: selected.provider.id,

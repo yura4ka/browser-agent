@@ -59,7 +59,12 @@ export type LLMUsage = {
 export type LLMStreamEvent =
   | { type: "text-delta"; text: string }
   | { type: "tool-call-delta"; call: ToolCallDelta }
-  | { type: "message-complete"; message: AssistantMessage; usage?: LLMUsage }
+  | {
+      type: "message-complete";
+      message: AssistantMessage;
+      usage?: LLMUsage;
+      finishReason?: string;
+    }
   | { type: "sse-comment"; content: string }
   | {
       type: "error";

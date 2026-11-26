@@ -21,7 +21,8 @@ export type BrowserEvidence =
       snapshotId: string;
       queryKey: string;
     })
-  | (EvidenceOrigin & { purpose: "element" | "screenshot" })
+  | (EvidenceOrigin & { purpose: "element" })
+  | (EvidenceOrigin & { purpose: "screenshot"; viewportSignature?: bigint })
   | (EvidenceOrigin & {
       purpose: "navigation";
       destination: string;
