@@ -61,6 +61,39 @@ function historicalData(
   });
 }
 
+function hasSensitiveValues(fact: SourceFact): boolean {
+  if ("text" in fact) return sensitive.test(fact.text);
+  if ("cells" in fact) return fact.cells.some((cell) => sensitive.test(cell));
+  return [fact.term, fact.definition].some((value) => sensitive.test(value));
+}
+
+function fitExcerpt(
+  fact: SourceFact,
+  tabId: string,
+  heading: string,
+  truncated: boolean,
+): Pick<Fact, "excerpt" | "size" | "truncated"> | undefined {
+  const bytes = (excerpt: SourceFact, truncated: boolean) =>
+    messageBytes(historicalData(tabId, heading, [excerpt], truncated)) + 1;
+  const size = bytes(fact, truncated);
+  if (size <= sourceLimit) return { excerpt: fact, size, truncated };
+  if (!("text" in fact)) return; // Don't split a label from its value.
+
+  const chars = Array.from(clipUtf8(fact.text, sourceLimit));
+  let low = 0;
+  let high = chars.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const prefix = { ...fact, text: chars.slice(0, mid).join("") };
+    if (bytes(prefix, true) <= sourceLimit) low = mid;
+    else high = mid - 1;
+  }
+  if (low === 0) return;
+
+  const excerpt = { ...fact, text: chars.slice(0, low).join("") };
+  return { excerpt, size: bytes(excerpt, true), truncated: true };
+}
+
 export class TurnEvidence {
   readonly live = new Map<ToolResultMessage, BrowserEvidence>();
   readonly failures = new Map<ToolResultMessage, ToolFailure>();
@@ -106,73 +139,58 @@ export class TurnEvidence {
     tabId: string,
     source: SourceRead,
   ) {
-    const { documentId } = source;
-    const sameSource = (entry: Fact) =>
+    const { documentId, routeKey } = source;
+    const sameDocument = (entry: Fact) =>
       entry.tabId === tabId && entry.documentId === documentId;
     const heading =
       source.heading && !sensitive.test(source.heading)
         ? clipUtf8(source.heading, 96)
         : undefined;
+    const display = heading ?? "Unlabeled document";
+    const truncated = source.truncated || heading !== source.heading;
+
     for (const fact of source.facts) {
+      if (hasSensitiveValues(fact)) continue;
+
       const importance =
         rank[source.kind] +
         Number(fact.kind === "definition" || fact.kind === "row");
-      const values =
-        "text" in fact
-          ? [fact.text]
-          : "cells" in fact
-            ? fact.cells
-            : [fact.term, fact.definition];
-      if (values.some((value) => sensitive.test(value))) continue;
       // Cross-deduplicate explicit paragraph reads and overview paragraphs.
       const key = Bun.hash(JSON.stringify("text" in fact ? fact.text : fact));
-      const duplicate = this.facts.find(
-        (entry) =>
-          entry.key === key &&
-          (sameSource(entry) ||
-            (entry.tabId === tabId &&
-              source.routeKey !== undefined &&
-              entry.routeKey === source.routeKey)),
-      );
+      const duplicate = this.findDuplicate(key, tabId, source);
       if (duplicate && duplicate.rank >= importance) continue;
-      const display = heading ?? "Unlabeled document";
-      const bytes = (fact: SourceFact, truncated: boolean) =>
-        messageBytes(historicalData(tabId, display, [fact], truncated)) + 1;
-      let truncated = source.truncated || heading !== source.heading;
-      let excerpt = fact;
-      if (bytes(fact, truncated) > sourceLimit && "text" in fact) {
-        const chars = Array.from(clipUtf8(fact.text, sourceLimit));
-        let low = 0;
-        let high = chars.length;
-        while (low < high) {
-          const mid = Math.ceil((low + high) / 2);
-          const prefix = { ...fact, text: chars.slice(0, mid).join("") };
-          if (bytes(prefix, true) <= sourceLimit) low = mid;
-          else high = mid - 1;
-        }
-        if (low === 0) continue;
-        excerpt = { ...fact, text: chars.slice(0, low).join("") };
-        truncated = true;
-      }
-      const size = bytes(excerpt, truncated);
-      if (size > sourceLimit) continue; // Don't split a label from its value.
+
+      const fitted = fitExcerpt(fact, tabId, display, truncated);
+      if (!fitted) continue;
+
       if (duplicate)
         this.facts = this.facts.filter((entry) => entry !== duplicate);
       this.facts.push({
         result,
         tabId,
         documentId,
-        routeKey: source.routeKey,
+        routeKey,
         key,
         rank: importance,
-        size,
-        excerpt,
         heading: display,
-        truncated,
+        ...fitted,
       });
-      this.evict(sourceLimit, sameSource);
+      this.evict(sourceLimit, sameDocument);
       this.evict(totalLimit, () => true);
     }
+  }
+
+  private findDuplicate(
+    key: bigint,
+    tabId: string,
+    { documentId, routeKey }: SourceRead,
+  ): Fact | undefined {
+    return this.facts.find((entry) => {
+      if (entry.key !== key || entry.tabId !== tabId) return false;
+      const sameDocument = entry.documentId === documentId;
+      const sameRoute = routeKey !== undefined && entry.routeKey === routeKey;
+      return sameDocument || sameRoute;
+    });
   }
 
   private evict(limit: number, matches: (entry: Fact) => boolean): void {

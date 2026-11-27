@@ -78,6 +78,31 @@ test("repeated refreshes deduplicate unchanged facts; inaccessible tabs contribu
   expect(JSON.stringify(remaining[0].message)).not.toContain("VEN-42");
 });
 
+test("a higher-ranked duplicate replaces the original only if it fits", () => {
+  const store = new TurnEvidence();
+  const source = {
+    kind: "overview",
+    documentId: 1,
+    heading: "Short",
+    facts: [
+      { kind: "definition", term: "Vendor", definition: "x".repeat(1010) },
+    ],
+    truncated: false,
+  } satisfies SourceRead;
+  ingest(store, source, 1);
+
+  // The longer heading puts the same indivisible definition over the byte cap.
+  ingest(store, { ...source, kind: "section", heading: "H".repeat(96) }, 2);
+  expect(
+    store.project(accessible).map(({ result }) => result.toolCallId),
+  ).toEqual(["call-1"]);
+
+  ingest(store, { ...source, kind: "section" }, 3);
+  expect(
+    store.project(accessible).map(({ result }) => result.toolCallId),
+  ).toEqual(["call-3"]);
+});
+
 test("exact UTF-8 caps leave room for multiple sources; focused and explicit reads displace broad reads", () => {
   const store = new TurnEvidence();
   for (let id = 1; id < 12; id++) {
