@@ -4,11 +4,17 @@ import {
   taskCheckpointSchema,
 } from "@/core/taskCheckpoint";
 import { ToolFailure } from "@/core/toolFailure";
-import { isRecoverySnapshot } from "@/services/browser/evidence";
+import {
+  type BrowserEvidence,
+  isRecoverySnapshot,
+} from "@/services/browser/evidence";
 import type { ToolResult } from "@/tools/types";
 import { browserTabId, isBrowserMutation } from "./browserCalls";
 
 type Pending = TaskCheckpoint["pending"][number];
+type LinkVisit = NonNullable<TaskCheckpoint["linkVisits"]>[number];
+type NavigationEvidence = Extract<BrowserEvidence, { purpose: "navigation" }>;
+type SnapshotEvidence = Extract<BrowserEvidence, { purpose: "snapshot" }>;
 
 export function continuationCheckpoint(
   request: UserMessage,
@@ -38,7 +44,7 @@ export class TurnCheckpoint {
       url: string;
       revision: number;
       pending: Pending;
-      link?: { sourceHeading: string; label: string };
+      link?: NavigationEvidence["link"];
     }
   >();
 
@@ -51,8 +57,6 @@ export class TurnCheckpoint {
 
   record(call: ToolCall, result: ToolResult): void {
     const evidence = result.evidence;
-    const navigation =
-      evidence?.purpose === "navigation" ? evidence : undefined;
     const tabId =
       evidence && "tabId" in evidence ? evidence.tabId : browserTabId(call);
     if (!tabId) return;
@@ -65,65 +69,79 @@ export class TurnCheckpoint {
     this.activeTab = tabId;
 
     if (evidence && isRecoverySnapshot(evidence)) {
-      const destination = this.destinations.get(tabId);
-      if (
-        destination &&
-        evidence.revision > destination.revision &&
-        evidence.documentUrl !== destination.url
-      ) {
-        // A later visit to the expected URL cannot verify this link if the first
-        // whole-page observation of its outcome was somewhere else.
-        destination.link = undefined;
-      }
-      if (
-        destination &&
-        evidence.revision > destination.revision &&
-        evidence.documentUrl === destination.url
-      ) {
-        this.destinations.delete(tabId);
-        const index = this.pending.lastIndexOf(destination.pending);
-        if (index < 0) return;
-        const [pending] = this.pending.splice(index, 1);
-        if (
-          pending.action !== "navigate" &&
-          pending.action !== "newTab" &&
-          pending.action !== "click"
-        )
-          return;
-        this.facts.push({
-          tabId,
-          kind: "destination-observed",
-          action: pending.action,
-          observedBy: "getAriaSnapshot",
-        });
-        if (this.facts.length > 8) this.facts.shift();
-        if (destination.link && evidence.heading) {
-          const visit = {
-            tabId,
-            ...destination.link,
-            destinationHeading: evidence.heading,
-          };
-          const duplicate = this.linkVisits.findIndex(
-            (entry) =>
-              entry.tabId === tabId &&
-              entry.sourceHeading === visit.sourceHeading &&
-              entry.label === visit.label &&
-              entry.destinationHeading === visit.destinationHeading,
-          );
-          if (duplicate !== -1) this.linkVisits.splice(duplicate, 1);
-          this.linkVisits.push(visit);
-          if (this.linkVisits.length > 3) this.linkVisits.shift();
-        }
-      }
+      this.observeDestination(tabId, evidence);
       return;
     }
 
-    const action = call.toolName;
-    if (
-      (!isBrowserMutation(action) && action !== "newTab") ||
-      (!uncertain && (action === "scroll" || action === "scrollIntoView"))
-    )
+    const navigation =
+      evidence?.purpose === "navigation" ? evidence : undefined;
+    this.recordPendingAction(tabId, call.toolName, uncertain, navigation);
+  }
+
+  private observeDestination(tabId: string, evidence: SnapshotEvidence): void {
+    const destination = this.destinations.get(tabId);
+    if (!destination) return;
+
+    const isNewer = evidence.revision > destination.revision;
+    if (!isNewer) return;
+
+    if (evidence.documentUrl !== destination.url) {
+      // A later visit to the expected URL cannot verify this link if the first
+      // whole-page observation of its outcome was somewhere else.
+      destination.link = undefined;
       return;
+    }
+
+    this.destinations.delete(tabId);
+    const index = this.pending.lastIndexOf(destination.pending);
+    if (index < 0) return;
+
+    const [pending] = this.pending.splice(index, 1);
+    const { action } = pending;
+    if (action !== "navigate" && action !== "newTab" && action !== "click")
+      return;
+
+    this.facts.push({
+      tabId,
+      kind: "destination-observed",
+      action,
+      observedBy: "getAriaSnapshot",
+    });
+    if (this.facts.length > 8) this.facts.shift();
+
+    if (destination.link && evidence.heading) {
+      this.recordLinkVisit({
+        tabId,
+        ...destination.link,
+        destinationHeading: evidence.heading,
+      });
+    }
+  }
+
+  private recordLinkVisit(visit: LinkVisit): void {
+    const duplicate = this.linkVisits.findIndex(
+      (entry) =>
+        entry.tabId === visit.tabId &&
+        entry.sourceHeading === visit.sourceHeading &&
+        entry.label === visit.label &&
+        entry.destinationHeading === visit.destinationHeading,
+    );
+    if (duplicate !== -1) this.linkVisits.splice(duplicate, 1);
+    this.linkVisits.push(visit);
+    if (this.linkVisits.length > 3) this.linkVisits.shift();
+  }
+
+  private recordPendingAction(
+    tabId: string,
+    action: ToolCall["toolName"],
+    uncertain: boolean,
+    navigation?: NavigationEvidence,
+  ): void {
+    if (!isBrowserMutation(action) && action !== "newTab") return;
+
+    const isScroll = action === "scroll" || action === "scrollIntoView";
+    if (isScroll && !uncertain) return;
+
     const pending: Pending = {
       tabId,
       action,
@@ -132,6 +150,7 @@ export class TurnCheckpoint {
     if (action === "navigate" || action === "newTab" || action === "reload") {
       this.destinations.delete(tabId);
     }
+
     if (navigation) {
       pending.condition =
         action === "click"
@@ -144,6 +163,7 @@ export class TurnCheckpoint {
         link: action === "click" ? navigation.link : undefined,
       });
     }
+
     this.pending.push(pending);
     if (this.pending.length > 8) this.pending.shift();
   }
