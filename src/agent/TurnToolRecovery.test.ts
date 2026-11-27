@@ -109,6 +109,37 @@ test("changed viewport evidence permits continued scrolling for visual tasks", a
   }
 });
 
+test("the scroll limit takes precedence over an unchanged retry", async () => {
+  const tabId = "tab";
+  const recovery = new TurnToolRecovery(() => ({ revision: 1 }));
+  let dispatches = 0;
+  const scroll = () =>
+    recovery.execute(
+      { toolName: "scroll", callId: "wheel", args: { tabId, y: 300 } },
+      async () => {
+        dispatches++;
+        return {
+          ok: false,
+          error: new ToolFailure(
+            "INVALID_ARGS",
+            "bad scroll",
+            "Correct the arguments.",
+          ),
+        };
+      },
+    );
+
+  expect(code(await scroll())).toBe("INVALID_ARGS");
+  expect(code(await scroll())).toBe("INVALID_ARGS");
+  expect(recovery.handoff.map(({ warning }) => warning.kind)).toEqual([
+    "INVALID_ARGS",
+  ]);
+  const blocked = await scroll();
+  expect(code(blocked)).toBe("NO_PROGRESS");
+  if (!blocked.ok) expect(blocked.error.message).toContain("repeated scroll");
+  expect(dispatches).toBe(2);
+});
+
 test.each([
   false,
   true,
@@ -407,6 +438,45 @@ test.each([
   }
 });
 
+test("caps queued search alternatives until the next iteration", async () => {
+  const tabId = "tab";
+  const snapshotId = "snapshot";
+  const revision = 1;
+  const recovery = new TurnToolRecovery(() => ({ revision, snapshotId }));
+  const executed: string[] = [];
+  const search = (text: string) =>
+    recovery.execute(
+      { toolName: "findElements", callId: text, args: { tabId, text } },
+      async () => {
+        executed.push(text);
+        return {
+          ...toolFailure("NO_MATCH", "observation", "Follow a link."),
+          evidence: {
+            purpose: "search-miss",
+            tabId,
+            snapshotId,
+            revision,
+            queryKey: elementSearchKey({ tabId, text }),
+          },
+        };
+      },
+    );
+
+  expect(code(await search("timeline"))).toBe("NO_MATCH");
+  expect(code(await search("timeline"))).toBe("NO_PROGRESS");
+
+  const included = new Map([[tabId, snapshotId]]);
+  recovery.startIteration(included);
+  const alternatives = ["date", "time", "timestamp", "date range"];
+  for (const query of alternatives) await search(query);
+  expect(code(await search("calendar"))).toBe("NO_PROGRESS");
+  expect(executed).toEqual(["timeline", "timeline", ...alternatives]);
+
+  recovery.startIteration(included);
+  await search("calendar");
+  expect(executed.at(-1)).toBe("calendar");
+});
+
 test("an uncertain mutation needs a fresh observation and a new model iteration before another action", async () => {
   let snapshotId = "previous";
   let revision = 1;
@@ -526,11 +596,30 @@ function readElement(
   );
 }
 
-test("a novel section read clears a search stall", async () => {
+test("a viewport change alone keeps a search stall, but a novel section read clears it", async () => {
   const tabId = "tab";
   const snapshotId = "current";
   const revision = 1;
-  const recovery = new TurnToolRecovery(() => ({ revision, snapshotId }));
+  const documentUrl = "https://example.test/timeline";
+  const document = { id: 1, route: Bun.hash(documentUrl) };
+  const recovery = new TurnToolRecovery(() => ({
+    revision,
+    snapshotId,
+    document,
+  }));
+  const screenshot = (viewportSignature: bigint) =>
+    recovery.execute(
+      { toolName: "screenshot", callId: "capture", args: { tabId } },
+      async () => ({
+        ...Result.Ok([]),
+        evidence: {
+          purpose: "screenshot",
+          tabId,
+          revision,
+          viewportSignature,
+        },
+      }),
+    );
   const search = () =>
     recovery.execute(
       {
@@ -547,16 +636,20 @@ test("a novel section read clears a search stall", async () => {
           snapshotId,
           generation: "cached",
           wholePage: true,
-          documentUrl: "https://example.test/timeline",
+          documentUrl,
           signature: 1n,
           queryKey: elementSearchKey({ tabId, text: "checkpoint" }),
         },
       }),
     );
+  await screenshot(1n);
   await search();
   await search();
   expect(recovery.handoff).toHaveLength(1);
   recovery.startIteration(new Map([[tabId, snapshotId]]));
+  expect((await screenshot(2n)).ok).toBe(true);
+  expect(recovery.handoff).toHaveLength(1);
+
   const content = "Mitigation started at 14:05.";
   const result = await recovery.execute(
     {

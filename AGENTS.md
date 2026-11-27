@@ -9,9 +9,12 @@ Before finishing work, always run type and Biome checks.
 
 - Let Biome handle formatting and import order. Use `import type` for type-only imports, `@/` across subsystems, and relative imports within a subsystem.
 - Keep the main path easy to follow. Prefer early returns for guard cases over nested `if/else`. Validate untrusted input at the boundary with Zod; don’t repeat checks already guaranteed by validation or types.
-- Keep related code together. Split large files by responsibility, not just by length. Follow neighboring modules’ naming and layout; avoid helpers or wrappers that only add indirection.
+- Split large classes and files by responsibility, not by line count. Keep related code together and follow neighboring modules’ naming and layout.
+- Break large functions into focused helpers. Keep the top-level function as a coordinator that makes the order of operations and early exits clear. Avoid helpers or wrappers that only add indirection.
+- Extract complex conditions into named predicates. Give intermediate checks meaningful names so each part of the decision is easy to understand.
 - Keep provider classes thin: wire the catalog and transport, and leave model discovery to the catalog, protocol mapping to the transport, and streamed message assembly to the builder. Keep shared contracts in `types.ts` and wire types with their provider.
 - Keep managers focused on coordination: `ProviderManager` owns registration and selection; `ToolManager` validates arguments, dispatches calls, and normalizes results. Leave implementation details to providers and tools.
+- Split logical blocks of code, large variable declarations, or unrelated if statements by new line.
 
 ## Bun
 
@@ -19,9 +22,8 @@ Default to using Bun instead of Node.js.
 
 - Use `bun <file>` instead of `node <file>` or `ts-node <file>`
 - Use `bun test` instead of `jest` or `vitest`
-- Use `bun build <file.html|file.ts|file.css>` instead of `webpack` or `esbuild`
-- Use `bun install` instead of `npm install` or `yarn install` or `pnpm install`
-- Use `bun run <script>` instead of `npm run <script>` or `yarn run <script>` or `pnpm run <script>`
+- Use `bun install` instead of `npm install`
+- Use `bun run <script>` instead of `npm run <script>`
 - Use `bunx <package> <command>` instead of `npx <package> <command>`
 - Bun automatically loads .env, so don't use dotenv.
 

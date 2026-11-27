@@ -19,7 +19,7 @@ type Stall = {
   scope: Scope;
 };
 
-type Episode = Stall & {
+export type Episode = Stall & {
   phase: Phase;
   rounds: number;
   shown: boolean;
