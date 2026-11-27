@@ -6,14 +6,18 @@ import type {
   UserMessage,
 } from "@/core/messages";
 import { type CanonicalError, Result } from "@/core/Result";
-import type { AgentSession, AgentTurnStatus } from "@/core/session";
+import type {
+  AgentSession,
+  AgentTurnStatus,
+  SessionContext,
+} from "@/core/session";
 import type { TaskCheckpoint } from "@/core/taskCheckpoint";
 import type { ProviderManager } from "@/providers/ProviderManager";
 import type { LLMUsage, SelectedModel } from "@/providers/types";
 import type { BrowserService } from "@/services/browser/BrowserService";
 import type { ToolManager } from "@/tools/ToolManager";
 import type { ToolResult } from "@/tools/types";
-import type { ContextManager } from "./ContextManager";
+import type { ContextInput, ContextManager } from "./ContextManager";
 import { continuationCheckpoint, TurnCheckpoint } from "./TurnCheckpoint";
 import { messageBytes, TurnEvidence } from "./TurnEvidence";
 import { TurnToolRecovery } from "./TurnToolRecovery";
@@ -24,6 +28,17 @@ const REQUIRED_REQUEST_LIMIT =
   "The provider rejected the request at its size limit. Stopped rather than dropping the saved prompt, user request, or required recovery and verification context.";
 
 class RequestLimitError extends Error {}
+
+type AssistantResponse = {
+  message: AssistantMessage;
+  usage?: LLMUsage;
+  finishReason?: string;
+};
+
+type AssistantRequestFailure = {
+  stage: "initial-context" | "request";
+  message: string;
+};
 
 export class Agent {
   constructor(
@@ -89,8 +104,7 @@ export class Agent {
           return;
         }
 
-        const loopRecovery = recovery.handoff;
-        const input = {
+        const assistantResult = yield* this.requestAssistant(selected, deps, {
           session: deps.session,
           newMessage: message,
           turnMessages,
@@ -99,57 +113,20 @@ export class Agent {
           activeTab: checkpoint.activeTab,
           checkpoint: checkpoint.snapshot(),
           verification: recovery.verificationSnapshots,
-          loopRecovery,
-        };
-        const projection = this.context.buildContext(input);
+          loopRecovery: recovery.handoff,
+        });
 
-        if (!projection.ok) {
-          finish("failed", projection.error.message);
-          yield { type: "error", error: projection.error.message };
+        const failedBeforeRequest =
+          Result.isErr(assistantResult) &&
+          assistantResult.error.stage === "initial-context";
+        if (deps.signal?.aborted && !failedBeforeRequest) {
+          finish("aborted", "Aborted");
+          yield { type: "error", error: "Aborted" };
           return;
         }
-
-        let { recoverySnapshots } = projection.value;
-        let assistantResult = yield* this.streamAssistantMessage(
-          selected,
-          deps,
-          projection.value.messages,
-        );
-
-        if (
-          !assistantResult.ok &&
-          assistantResult.error instanceof RequestLimitError
-        ) {
-          if (!deps.signal?.aborted) {
-            const tighter = this.context.buildContext(input, "tight");
-            if (!tighter.ok) assistantResult = tighter;
-            else if (
-              messageBytes(tighter.value.messages) <
-              messageBytes(projection.value.messages)
-            ) {
-              recoverySnapshots = tighter.value.recoverySnapshots;
-              assistantResult = yield* this.streamAssistantMessage(
-                selected,
-                deps,
-                tighter.value.messages,
-              );
-            }
-          }
-          if (
-            !assistantResult.ok &&
-            assistantResult.error instanceof RequestLimitError
-          ) {
-            assistantResult = Result.fromCanonical(REQUIRED_REQUEST_LIMIT);
-          }
-        }
-
-        if (Result.isErr(assistantResult) || deps.signal?.aborted) {
-          const aborted = deps.signal?.aborted;
-          const error =
-            !aborted && Result.isErr(assistantResult)
-              ? assistantResult.error.message
-              : "Aborted";
-          finish(aborted ? "aborted" : "failed", error);
+        if (Result.isErr(assistantResult)) {
+          const { message: error } = assistantResult.error;
+          finish("failed", error);
           yield { type: "error", error };
           return;
         }
@@ -158,6 +135,7 @@ export class Agent {
           message: assistantMessage,
           usage,
           finishReason,
+          recoverySnapshots,
         } = assistantResult.value;
         recovery.startIteration(recoverySnapshots);
         if (usage) {
@@ -183,42 +161,18 @@ export class Agent {
           return;
         }
 
-        for (const toolCall of toolCalls) {
-          if (deps.signal?.aborted) {
-            finish("aborted", "Aborted");
-            yield { type: "error", error: "Aborted" };
-            return;
-          }
-
-          yield { type: "tool-call", call: toolCall };
-          deps.signal?.throwIfAborted();
-
-          const toolResult = await recovery.execute(toolCall, () =>
-            this.tools.execute(
-              { browser: this.browser, session: toolSession },
-              toolCall,
-            ),
-          );
-
-          const toolMessage = this.createToolResultMessage(
-            toolCall,
-            toolResult,
-          );
-          turnMessages.push(toolMessage);
-          checkpoint.record(toolCall, toolResult);
-
-          evidence.record(toolMessage, toolResult);
-          const { evidence: _browserEvidence, ...publicResult } = toolResult;
-          yield {
-            type: "tool-result",
-            callId: toolCall.callId,
-            result: publicResult,
-          };
-        }
-        const failure = recovery.finishIteration();
-        if (failure) {
-          finish("failed", failure.message);
-          yield { type: "error", error: failure.message };
+        const toolBatch = yield* this.executeToolCalls(toolCalls, {
+          session: toolSession,
+          signal: deps.signal,
+          turnMessages,
+          checkpoint,
+          evidence,
+          recovery,
+        });
+        if (Result.isErr(toolBatch)) {
+          const { message: error } = toolBatch.error;
+          finish("failed", error);
+          yield { type: "error", error };
           return;
         }
       }
@@ -241,16 +195,117 @@ export class Agent {
     }
   }
 
+  private async *requestAssistant(
+    selected: SelectedModel,
+    deps: AgentDeps,
+    input: ContextInput,
+  ): AsyncGenerator<
+    AgentEvent,
+    Result<
+      AssistantResponse & { recoverySnapshots: ReadonlyMap<string, string> },
+      AssistantRequestFailure
+    >
+  > {
+    const projection = this.context.buildContext(input);
+    if (Result.isErr(projection)) {
+      return Result.Err({
+        stage: "initial-context",
+        message: projection.error.message,
+      });
+    }
+
+    let { recoverySnapshots } = projection.value;
+    let response = yield* this.streamAssistantMessage(
+      selected,
+      deps,
+      projection.value.messages,
+    );
+
+    const shouldRetry =
+      Result.isErr(response) &&
+      response.error instanceof RequestLimitError &&
+      !deps.signal?.aborted;
+    if (shouldRetry) {
+      const tighter = this.context.buildContext(input, "tight");
+      if (Result.isErr(tighter)) {
+        return Result.Err({ stage: "request", message: tighter.error.message });
+      }
+
+      const reducesRequestSize =
+        messageBytes(tighter.value.messages) <
+        messageBytes(projection.value.messages);
+      if (reducesRequestSize) {
+        recoverySnapshots = tighter.value.recoverySnapshots;
+        response = yield* this.streamAssistantMessage(
+          selected,
+          deps,
+          tighter.value.messages,
+        );
+      }
+    }
+
+    if (Result.isErr(response)) {
+      const message =
+        response.error instanceof RequestLimitError
+          ? REQUIRED_REQUEST_LIMIT
+          : response.error.message;
+      return Result.Err({ stage: "request", message });
+    }
+
+    return Result.Ok({ ...response.value, recoverySnapshots });
+  }
+
+  private async *executeToolCalls(
+    toolCalls: readonly ToolCall[],
+    {
+      session,
+      signal,
+      turnMessages,
+      checkpoint,
+      evidence,
+      recovery,
+    }: {
+      session: SessionContext;
+      signal?: AbortSignal;
+      turnMessages: CanonicalMessage[];
+      checkpoint: TurnCheckpoint;
+      evidence: TurnEvidence;
+      recovery: TurnToolRecovery;
+    },
+  ): AsyncGenerator<AgentEvent, Result<void>> {
+    for (const toolCall of toolCalls) {
+      signal?.throwIfAborted();
+      yield { type: "tool-call", call: toolCall };
+      signal?.throwIfAborted();
+
+      const toolResult = await recovery.execute(toolCall, () =>
+        this.tools.execute({ browser: this.browser, session }, toolCall),
+      );
+
+      const toolMessage = this.createToolResultMessage(toolCall, toolResult);
+      turnMessages.push(toolMessage);
+      checkpoint.record(toolCall, toolResult);
+      evidence.record(toolMessage, toolResult);
+
+      const { evidence: _browserEvidence, ...publicResult } = toolResult;
+      yield {
+        type: "tool-result",
+        callId: toolCall.callId,
+        result: publicResult,
+      };
+    }
+
+    const failure = recovery.finishIteration();
+    return failure ? Result.Err(failure) : Result.Ok(undefined);
+  }
+
   private async *streamAssistantMessage(
     selected: SelectedModel,
     deps: AgentDeps,
     messages: CanonicalMessage[],
   ): AsyncGenerator<
     AgentEvent,
-    Result<
-      { message: AssistantMessage; usage?: LLMUsage; finishReason?: string },
-      CanonicalError | RequestLimitError
-    >,
+    Result<AssistantResponse, CanonicalError | RequestLimitError>,
     unknown
   > {
     let streamedText = false;

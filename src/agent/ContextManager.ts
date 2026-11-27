@@ -25,7 +25,7 @@ type Projection = {
   recoverySnapshots: ReadonlyMap<string, string>;
 };
 
-type Input = {
+export type ContextInput = {
   session: AgentSession;
   newMessage: UserMessage;
   turnMessages: readonly CanonicalMessage[];
@@ -49,7 +49,7 @@ export class ContextManager {
   ) {}
 
   buildContext(
-    input: Input,
+    input: ContextInput,
     mode: "normal" | "tight" = "normal",
   ): Result<Projection> {
     const system = {
@@ -174,7 +174,7 @@ export class ContextManager {
   }
 }
 
-function prepareRecoveryContext(input: Input) {
+function prepareRecoveryContext(input: ContextInput) {
   const verificationTabs = [...(input.verification?.keys() ?? [])];
   const loopTabs = new Set<string>();
   const guidance: CanonicalMessage[] = [];
@@ -231,7 +231,7 @@ function prepareRecoveryContext(input: Input) {
 }
 
 function projectCurrentTurn(
-  input: Input,
+  input: ContextInput,
   tight: boolean,
   required: (item: BrowserEvidence) => boolean,
 ) {
@@ -261,7 +261,7 @@ function projectCurrentTurn(
 }
 
 function collectPriorContext(
-  input: Input,
+  input: ContextInput,
   activeTab: string | undefined,
   needsVerification: (tabId: string) => boolean,
 ): Candidate[] {

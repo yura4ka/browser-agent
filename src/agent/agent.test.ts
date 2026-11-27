@@ -229,6 +229,52 @@ test("interrupted partial tool calls never execute and user cancellation is save
 });
 
 describe("Agent", () => {
+  test("cancelling after a tool-call event stops the batch before dispatch", async () => {
+    const controller = new AbortController();
+    const session = createSession();
+    const firstCall = { callId: "first", toolName: "fixture", args: "{}" };
+    const secondCall = { ...firstCall, callId: "second" };
+    const reply = assistantMessage("", [firstCall, secondCall]);
+    const { providers, requests } = await createProviderManager([
+      [{ type: "message-complete", message: reply }],
+    ]);
+    let executions = 0;
+    const tools = new ToolManager().addTool(
+      createTool({
+        name: "fixture",
+        description: "Unit test",
+        argsSchema: z.object({}),
+        execute: async () => {
+          executions++;
+          return Result.Ok({ type: "text", content: "fixture" });
+        },
+      }),
+    );
+    const message = userMessage("Use a tool");
+    const events = createAgent(providers, tools).runTurn(
+      { session, config, signal: controller.signal },
+      message,
+    );
+
+    expect((await events.next()).value).toEqual({
+      type: "tool-call",
+      call: firstCall,
+    });
+    controller.abort();
+
+    expect(await collectEvents(events)).toEqual([
+      { type: "error", error: "Aborted" },
+    ]);
+    expect(executions).toBe(0);
+    expect(requests).toHaveLength(1);
+    expect(session.turns).toHaveLength(1);
+    expect(session.turns[0]).toMatchObject({
+      status: "aborted",
+      error: "Aborted",
+      messages: [message, reply],
+    });
+  });
+
   test("streams a completed assistant response and appends a turn", async () => {
     const session = createSession();
     const { providers, requests } = await createProviderManager([
