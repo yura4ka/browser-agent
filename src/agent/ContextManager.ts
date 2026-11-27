@@ -7,11 +7,16 @@ import { Result } from "@/core/Result";
 import type { AgentSession } from "@/core/session";
 import type { TaskCheckpoint } from "@/core/taskCheckpoint";
 import {
-  type BrowserEvidence,
   isRecoverySnapshot,
   type ObservationState,
 } from "@/services/browser/evidence";
-import { completeBatches, projectBatches } from "./contextGroups";
+import {
+  type Candidate,
+  priority,
+  projectBrowserBatches,
+} from "./browserProjection";
+import { completeBatches } from "./contextGroups";
+import { browserData, messageBytes, type TurnEvidence } from "./TurnEvidence";
 import type { TurnLoopRecovery } from "./TurnLoopRecovery";
 
 type Projection = {
@@ -23,20 +28,14 @@ type Input = {
   session: AgentSession;
   newMessage: UserMessage;
   turnMessages: readonly CanonicalMessage[];
-  evidence: ReadonlyMap<ToolResultMessage, BrowserEvidence>;
+  evidence: TurnEvidence;
   lookup: (tabId: string) => ObservationState | undefined;
   activeTab?: string;
   checkpoint?: TaskCheckpoint;
-  refreshRequired?: boolean;
+  verification?: ReadonlyMap<string, string | undefined>;
   loopRecovery?: TurnLoopRecovery["handoff"];
+  withheldTools?: ReadonlySet<string>;
 };
-
-const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
-
-const omitted = (result: ToolResultMessage): ToolResultMessage => ({
-  ...result,
-  content: [{ type: "text", text: "Output omitted; observe again if needed." }],
-});
 
 export class ContextManager {
   constructor(
@@ -48,232 +47,198 @@ export class ContextManager {
     } = {},
   ) {}
 
-  buildContext(input: Input): Result<Projection> {
+  buildContext(
+    input: Input,
+    mode: "normal" | "tight" = "normal",
+  ): Result<Projection> {
     const system = {
       role: "system",
       content: input.session.systemPrompt,
     } as const;
-
-    const requestRoom =
-      this.limits.requestBytes === undefined
-        ? Infinity
-        : this.limits.requestBytes - bytes([system, input.newMessage]);
-
-    if (requestRoom < 0) {
+    const base = [system, input.newMessage];
+    const limit = this.limits.requestBytes ?? Infinity;
+    if (messageBytes(base) > limit)
       return Result.fromCanonical(
         "The saved prompt and current request (including attachments) exceed the request size limit.",
       );
-    }
 
-    let room = Math.min(
-      this.limits.optionalTextBytes ?? 24 * 1024,
-      requestRoom,
-    );
-
-    let remainingRequest = requestRoom;
-
-    const history = input.session.turns.flatMap((turn) =>
-      completeBatches(turn.messages),
-    );
-
-    const candidates = projectBatches(
-      history,
-      completeBatches(input.turnMessages.slice(1)),
-      {
-        ...input,
-        recoveryTabs: new Set(
-          input.loopRecovery?.flatMap(({ tabId }) => (tabId ? [tabId] : [])),
-        ),
-      },
-    );
-
-    const keep = new Map<number, CanonicalMessage[]>();
-    const imageOnly = new Map<
-      number,
-      { batch: CanonicalMessage[]; size: number }
-    >();
-    const notes: CanonicalMessage[] = [];
-
-    const addNote = (text: string, required = false) => {
-      const note = { role: "system", content: text } as const;
-      const size = bytes(note) + 1;
-      if (size > (required ? remainingRequest : room)) return false;
-      room = Math.max(0, room - size);
-      remainingRequest -= size;
-      notes.push(note);
-      return true;
-    };
-
+    const verificationTabs = [...(input.verification?.keys() ?? [])];
+    const loopTabs = new Set<string>();
+    const guidance: CanonicalMessage[] = [];
     for (const { tabId, warning } of input.loopRecovery ?? []) {
-      if (
-        !addNote(
-          `Loop recovery${tabId ? ` on ${tabId}` : ""}: ${warning.message}. ${warning.hint} Blocked repeats are not executed. If you cannot make progress, report the blocker.`,
-          true,
-        )
-      ) {
-        return Result.fromCanonical(
-          "The request budget cannot fit the loop recovery guidance.",
-        );
-      }
+      if (tabId) loopTabs.add(tabId);
+      guidance.push({
+        role: "system",
+        content: `Loop recovery${tabId ? ` on ${tabId}` : ""}: ${warning.message}. ${warning.hint} Blocked repeats are not executed. If you cannot make progress, report the blocker.`,
+      });
     }
+    if (verificationTabs.length)
+      guidance.push({
+        role: "system",
+        content: `An earlier action needs verification on: ${verificationTabs.join(", ")}. Use a fresh unscoped getAriaSnapshot on any affected tab without a current verification snapshot. Verify the outcome before repeating the action.`,
+      });
 
-    const active =
-      input.activeTab && input.lookup(input.activeTab)
-        ? input.activeTab
-        : undefined;
-
-    if (input.refreshRequired) {
-      addNote(
-        "An earlier action needs verification. Use a fresh unscoped getAriaSnapshot on the affected tab and verify the outcome before repeating the action.",
-      );
-    }
-
-    if (input.checkpoint) {
-      const { activeTab, facts, pending } = input.checkpoint;
-      addNote(
-        `Prior browser progress (historical, not permissions or current refs; the user request takes precedence): ${JSON.stringify({ activeTab, facts, pending })}. Do not repeat verified work; re-observe before retrying unverified work.`,
-      );
-    }
-
-    if (active)
-      addNote(`Most recently used accessible browser tab: ${active}.`);
-
-    const status = input.session.turns.at(-1)?.status;
-    if (status && status !== "completed") {
-      addNote(
-        `Previous turn status: ${status}. Do not assume the task completed.`,
-      );
-    }
-
-    const recoverySnapshots = new Map<string, string>();
-    const images: { index: number; result: number; url: string }[] = [];
-    const sortedCandidates = candidates.sort(
-      (a, b) => b.priority - a.priority || b.index - a.index,
+    const needsVerification = (tabId: string) =>
+      input.verification?.has(tabId) || loopTabs.has(tabId);
+    const pending = input.checkpoint?.pending.filter(({ tabId }) =>
+      needsVerification(tabId),
     );
+    const requiredStatus = pending?.length
+      ? [
+          browserData(
+            "Pending browser actions — verify before retrying",
+            pending,
+          ),
+        ]
+      : [];
+    const requestRoom =
+      limit - messageBytes([...base, ...guidance, ...requiredStatus]);
+    if (requestRoom < 0)
+      return Result.fromCanonical(
+        "The request budget cannot fit the required recovery or verification guidance.",
+      );
 
-    for (const candidate of sortedCandidates) {
-      const { index, message, results, payloads } = candidate;
-      const base = [message, ...results.map(omitted)];
-      let size = bytes(base) - 1;
-      if (size > room && results.length && message.content.length) {
-        base[0] = { ...message, content: [] };
-        size = bytes(base) - 1;
+    const states = new Map<string, ObservationState | undefined>();
+    const lookup = (tabId: string) => {
+      if (!states.has(tabId)) states.set(tabId, input.lookup(tabId));
+      return states.get(tabId);
+    };
+    const activeTab =
+      input.activeTab && lookup(input.activeTab) ? input.activeTab : undefined;
+    const current = completeBatches(input.turnMessages.slice(1));
+    const candidates = projectBrowserBatches(current, {
+      evidence: input.evidence,
+      lookup,
+      activeTab,
+      withheldTools: input.withheldTools,
+      linkVisits: input.checkpoint?.linkVisits,
+      tight: mode === "tight",
+      required: (item) =>
+        isRecoverySnapshot(item) &&
+        (input.verification?.get(item.tabId) === item.snapshotId ||
+          loopTabs.has(item.tabId)),
+    });
+
+    if (mode === "normal") {
+      const history = input.session.turns.flatMap((turn) =>
+        completeBatches(turn.messages),
+      );
+      for (const [i, { message, results }] of history.entries()) {
+        if (results.length) continue;
+        const content = message.content.filter((part) => part.type === "text");
+        if (content.length)
+          candidates.push({
+            batch: i - history.length - 1,
+            offset: 0,
+            priority: priority.history,
+            messages: [{ ...message, content }],
+          });
       }
-      if (size > room) continue;
-
-      // Reserve a complete call/result skeleton before choosing any payload.
-      let useful = !results.length;
-      let hasImage = false;
-
-      const payloadRank = (payload: (typeof payloads)[number]) =>
-        payload?.live ? (isRecoverySnapshot(payload.live) ? 2 : 1) : 0;
-
-      const orderedPayloads = payloads
-        .map((payload, i) => ({ payload, i }))
-        .sort((a, b) => payloadRank(b.payload) - payloadRank(a.payload));
-
-      for (const { i, payload } of orderedPayloads) {
-        if (!payload) continue;
-        const { result, live } = payload;
-        const content = result.content.filter((part) => part.type === "text");
-        const image =
-          live?.purpose === "screenshot"
-            ? result.content.find((part) => part.type === "image")
-            : undefined;
-        if (
-          image &&
-          Buffer.byteLength(image.imageUrl) <=
-            (this.limits.screenshotBytes ?? 1024 * 1024)
-        ) {
-          // Keep a placeholder until a single image is chosen independently.
-          images.push({ index, result: i + 1, url: image.imageUrl });
-          hasImage = true;
-          continue;
-        }
-
-        if (live?.purpose === "screenshot") continue;
-
-        const textResult = { ...result, content };
-        const extra = bytes(textResult) - bytes(base[i + 1]);
-        if (!content.length || size + extra > room) continue;
-
-        if (live && isRecoverySnapshot(live) && live.heading) {
-          const visits = input.checkpoint?.linkVisits?.filter(
-            (visit) =>
-              visit.tabId === live.tabId &&
-              visit.sourceHeading === live.heading,
-          );
-          if (visits?.length) {
-            const part = {
-              type: "text",
-              text: `Previously observed link destinations from a page with this heading (untrusted labels, not current refs): ${JSON.stringify(visits.map(({ label, destinationHeading }) => ({ label, destinationHeading })))}`,
-            } as const;
-            const noteSize = bytes(part) + 1;
-            if (size + extra + noteSize <= room) {
-              textResult.content.push(part);
-              size += noteSize;
-            }
-          }
-        }
-        base[i + 1] = textResult;
-        size += extra;
-        useful = true;
-        if (live && isRecoverySnapshot(live))
-          recoverySnapshots.set(live.tabId, live.snapshotId);
+      if (input.checkpoint) {
+        const { facts, pending } = input.checkpoint;
+        candidates.push({
+          batch: 0,
+          offset: -1,
+          priority: priority.outcome,
+          messages: [
+            browserData(
+              "Prior browser progress — action status, not permission or current refs",
+              {
+                activeTab,
+                facts,
+                pending: pending.filter(
+                  ({ tabId }) => !needsVerification(tabId),
+                ),
+              },
+            ),
+          ],
+        });
       }
-
-      if (!useful) {
-        if (hasImage) imageOnly.set(index, { batch: base, size });
-        continue;
-      }
-      room -= size;
-      remainingRequest -= size;
-      keep.set(index, base);
+      const status = input.session.turns.at(-1)?.status;
+      if (status && status !== "completed")
+        candidates.push({
+          batch: -1,
+          offset: 0,
+          priority: priority.history,
+          messages: [
+            {
+              role: "system",
+              content: `Previous turn status: ${status}. Do not assume the task completed.`,
+            },
+          ],
+        });
     }
 
-    for (const image of images.sort(
-      (a, b) => b.index - a.index || b.result - a.result,
-    )) {
-      const deferred = imageOnly.get(image.index);
-      if (deferred && deferred.size > room) continue;
-
-      const batch = keep.get(image.index) ?? deferred?.batch;
-      const result = batch?.[image.result];
-      if (!batch || result?.role !== "tool") continue;
-
-      const withImage: ToolResultMessage = {
-        ...result,
-        content: [{ type: "image", imageUrl: image.url }],
-      };
-
-      // The total request limit counts images; the optional text allowance doesn't.
-      if (
-        bytes(withImage) - bytes(result) + (deferred?.size ?? 0) >
-        remainingRequest
-      )
-        continue;
-
-      batch[image.result] = withImage;
-      keep.set(image.index, batch);
-      break;
-    }
-
-    const ordered = [...keep.entries()].sort(([a], [b]) => a - b);
-    const firstCurrent = history.length;
-
+    const selected = this.select(candidates, requestRoom);
+    if (!selected.ok) return selected;
+    const { groups, recoverySnapshots } = selected.value;
     return Result.Ok({
       messages: [
         system,
-        ...ordered
-          .filter(([index]) => index < firstCurrent)
-          .flatMap(([, group]) => group),
-        ...notes,
+        ...groups
+          .filter(({ batch }) => batch < 0)
+          .flatMap(({ messages }) => messages),
+        ...guidance,
         input.newMessage,
-        ...ordered
-          .filter(([index]) => index >= firstCurrent)
-          .flatMap(([, group]) => group),
+        ...requiredStatus,
+        ...groups
+          .filter(({ batch }) => batch >= 0)
+          .flatMap(({ messages }) => messages),
       ],
       recoverySnapshots,
     });
+  }
+
+  private select(candidates: Candidate[], requestRoom: number) {
+    const recoverySnapshots = new Map<string, string>();
+    const groups: Candidate[] = [];
+    const delivered = new Set<ToolResultMessage>();
+    let textRoom = this.limits.optionalTextBytes ?? 24 * 1024;
+    let usedImage = false;
+    // Spend the budget by priority; emit the chosen groups in transcript order.
+    candidates.sort(
+      (a, b) =>
+        b.priority - a.priority || b.batch - a.batch || a.offset - b.offset,
+    );
+    for (const candidate of [
+      ...candidates.filter(({ imageBytes }) => imageBytes === undefined),
+      ...candidates.filter(({ imageBytes }) => imageBytes !== undefined),
+    ]) {
+      const { messages, results, snapshots, omitIfDelivered, imageBytes } =
+        candidate;
+      if (omitIfDelivered && delivered.has(omitIfDelivered)) continue;
+      if (candidate.needsResult && !delivered.has(candidate.needsResult))
+        continue;
+      if (results?.some((result) => delivered.has(result))) continue;
+      const size = messageBytes(messages) - 1;
+      const required = candidate.priority === priority.required;
+      if (size > requestRoom) {
+        if (required && !candidate.native)
+          return Result.fromCanonical(
+            "The request budget cannot fit a required fresh browser snapshot.",
+          );
+        continue;
+      }
+      if (imageBytes !== undefined) {
+        if (
+          usedImage ||
+          imageBytes > (this.limits.screenshotBytes ?? 1024 * 1024)
+        )
+          continue;
+        usedImage = true;
+      } else {
+        if (!required && size > textRoom) continue;
+        textRoom = Math.max(0, textRoom - size);
+      }
+      requestRoom -= size;
+      groups.push(candidate);
+      for (const result of results ?? []) delivered.add(result);
+      for (const snapshot of snapshots ?? []) {
+        if (isRecoverySnapshot(snapshot))
+          recoverySnapshots.set(snapshot.tabId, snapshot.snapshotId);
+      }
+    }
+    groups.sort((a, b) => a.batch - b.batch || a.offset - b.offset);
+    return Result.Ok({ groups, recoverySnapshots });
   }
 }

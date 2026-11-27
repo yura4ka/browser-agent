@@ -4,6 +4,7 @@ import { browserDebug, browserDebugEnabled } from "@/core/browserDebug";
 import { Result } from "@/core/Result";
 import { toolFailure } from "@/core/toolFailure";
 import { projectElement, utf8Length } from "./elementProjection";
+import type { SourceFact } from "./evidence";
 import type { ElementSearch } from "./types";
 
 const storedNodeLimit = 600;
@@ -44,6 +45,7 @@ type Node = {
   depth: number;
   children: Node[];
   partial: boolean;
+  sourceFact?: SourceFact;
 };
 
 type Observation = {
@@ -85,6 +87,7 @@ export function elementSearchKey(search: ElementSearch): string {
 type PageState = {
   queue: Promise<void>;
   revision: number;
+  documentId: number;
   tabId?: string;
   observation?: Observation;
 };
@@ -113,7 +116,7 @@ export class BrowserObservations {
     const existing = this.pages.get(page);
     if (existing) return existing;
 
-    const state = { queue: Promise.resolve(), revision: 0 };
+    const state = { queue: Promise.resolve(), revision: 0, documentId: 0 };
     this.pages.set(page, state);
 
     // Keep URL comparisons local; never write addresses or parameters to logs.
@@ -175,6 +178,7 @@ export class BrowserObservations {
     const state = this.pages.get(page);
     if (!state) return;
     state.revision++;
+    if (reason === "frame-navigated") state.documentId++;
     browserDebug("observation.invalidated", {
       tabId: state.tabId,
       reason,
@@ -187,6 +191,10 @@ export class BrowserObservations {
 
   revision(page: Page): number {
     return this.state(page).revision;
+  }
+
+  documentId(page: Page): number {
+    return this.state(page).documentId;
   }
 
   latest(page: Page, sessionId: string): Observation | undefined {
@@ -268,7 +276,7 @@ export class BrowserObservations {
     isCurrent: () => boolean,
   ) {
     const roots: Node[] = [];
-    const candidates: { entry: Entry; name?: string }[] = [];
+    const candidates: { node: Node; name?: string; sourceRole?: string }[] = [];
     const queue: { raw: unknown; parent?: Node }[] = [];
     let partial = false;
 
@@ -296,7 +304,7 @@ export class BrowserObservations {
       // Keep the iframe and all of its descendants out of the ref inventory.
       if (role === "iframe") continue;
       const entry: Entry = { role, ref, state };
-      const node = {
+      const node: Node = {
         entry,
         parent,
         depth: (parent?.depth ?? 0) + 1,
@@ -306,13 +314,17 @@ export class BrowserObservations {
 
       (parent?.children ?? roots).push(node);
 
+      const sourceRole = ["paragraph", "term", "row", "heading"].includes(role)
+        ? role
+        : undefined;
       if (
         ref &&
-        (name ||
+        (sourceRole ||
+          name ||
           text ||
           children?.slice(0, 64).some((child) => typeof child === "string"))
       ) {
-        candidates.push({ entry, name });
+        candidates.push({ node, name, sourceRole });
       } else if (!ref && role === "option" && name) {
         entry.name = name.slice(0, 200);
       }
@@ -334,14 +346,19 @@ export class BrowserObservations {
 
     for (let i = 0; i < candidates.length && isCurrent(); i += 16) {
       await Promise.all(
-        candidates.slice(i, i + 16).map(async ({ entry, name }) => {
+        candidates.slice(i, i + 16).map(async ({ node, name, sourceRole }) => {
+          const { entry } = node;
           if (!entry.ref) return;
           const result = await Result.fromPromise(
             page
               .getByRef(entry.ref)
-              .evaluate(projectElement, { mode: "label" } as const, {
-                timeout: 300,
-              }),
+              .evaluate(
+                projectElement,
+                { mode: "label", sourceRole } as const,
+                {
+                  timeout: 300,
+                },
+              ),
           );
           if (
             !result.ok ||
@@ -353,11 +370,27 @@ export class BrowserObservations {
           if (result.value.allowName && name) entry.name = name.slice(0, 200);
           const text = result.value.text.replace(/\s+/g, " ").slice(0, 200);
           if (text && text !== entry.name) entry.text = text;
+          node.sourceFact = result.value.sourceFact;
         }),
       );
     }
 
     return { roots, partial };
+  }
+}
+
+export function sourceHeading(observation: Observation): string | undefined {
+  for (const { node } of walk(observation.roots, storedDepthLimit, false)) {
+    const {
+      role,
+      state: { level },
+    } = node.entry;
+    if (
+      role === "heading" &&
+      level === 1 &&
+      node.sourceFact?.kind === "paragraph"
+    )
+      return node.sourceFact.text;
   }
 }
 
@@ -412,7 +445,12 @@ export function renderObservation(
   generation: "fresh" | "cached",
   scope?: Node,
   search?: ElementSearch,
-): Result<{ content: string; signature: bigint }> {
+): Result<{
+  content: string;
+  signature: bigint;
+  facts: SourceFact[];
+  truncated: boolean;
+}> {
   const roots = scope ? [scope] : observation.roots;
   const limit = search ? 12 : 110;
   const bytes = search ? 4200 : 7200;
@@ -519,6 +557,11 @@ export function renderObservation(
   }
 
   const truncated = captureLimited || outputLimited;
+  const facts = search
+    ? []
+    : shown.flatMap(({ entry, sourceFact }) =>
+        entry.role !== "heading" && sourceFact ? [sourceFact] : [],
+      );
   const next = captureLimited
     ? outputLimited
       ? `${captureNotice} ${outputNotice}`
@@ -530,6 +573,8 @@ export function renderObservation(
         : undefined;
 
   return Result.Ok({
+    facts: facts.slice(0, 24),
+    truncated: truncated || facts.length > 24,
     // Snapshot IDs, generation, and query arguments do not change the evidence.
     signature: Bun.hash(
       JSON.stringify([truncated, entries.map(({ evidence }) => evidence)]),

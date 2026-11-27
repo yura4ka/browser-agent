@@ -2,6 +2,7 @@
 
 import type { ElementHandle } from "playwright";
 import { ariaRoles } from "./ariaRoles";
+import type { SourceFact } from "./evidence";
 
 type ElementProjection = {
   tag?: string;
@@ -14,6 +15,8 @@ type ElementProjection = {
   matchesRequested?: boolean;
   selectedOptions?: { label: string; value: string }[];
   truncated?: boolean;
+  retainable?: boolean;
+  sourceFact?: SourceFact;
 };
 
 // This function runs inside the target's frame. Only return the requested
@@ -25,11 +28,13 @@ export function projectElement(
     roles,
     expectedText,
     maskPassword,
+    sourceRole,
   }: {
     mode: "label" | "text" | "inspect";
     roles?: readonly string[];
     expectedText?: string;
     maskPassword?: boolean;
+    sourceRole?: string;
   },
 ): ElementProjection | null {
   if (!(element instanceof Element) || !element.isConnected) return null;
@@ -37,6 +42,7 @@ export function projectElement(
   const privateSelector =
     "input[type=hidden], [hidden], [inert], [aria-hidden=true], script, style, template, noscript";
   const valueSelector = "input, textarea, select, [contenteditable]";
+  const historyExcluded = `${valueSelector}, form, button, [role=button], [role=textbox], [role=combobox], [role=listbox], [role=spinbutton], [role=slider], [role=switch], [role=checkbox], [role=radio]`;
 
   function closest(node: Element, selector: string): Element | null {
     const match = node.closest(selector);
@@ -228,44 +234,101 @@ export function projectElement(
       }
     }
 
-    return { allowName, text: text.trim() };
+    return {
+      allowName,
+      text: text.trim(),
+      sourceFact: structuredFact(element),
+    };
+  }
+
+  function structuredFact(element: Element): SourceFact | undefined {
+    if (!sourceRole) return;
+    const safeText = (node: Element) => {
+      if (
+        closest(node, `${privateSelector}, ${historyExcluded}`) ||
+        node.querySelector(historyExcluded)
+      )
+        return;
+      const { text, truncated } = visibleText(node, 384, 96);
+      if (text && !truncated) return text;
+    };
+
+    if (sourceRole === "paragraph" || sourceRole === "heading") {
+      const text = safeText(element);
+      if (text) return { kind: "paragraph", text };
+    }
+
+    if (sourceRole === "term" && element.localName === "dt") {
+      const sibling = element.nextElementSibling;
+      // Only keep an unambiguous HTML term/definition pair.
+      if (
+        sibling?.localName !== "dd" ||
+        sibling.nextElementSibling?.localName === "dd" ||
+        element.previousElementSibling?.localName === "dt" ||
+        !element.closest("dl")
+      )
+        return;
+      const term = safeText(element);
+      const definition = safeText(sibling);
+      if (term && definition) return { kind: "definition", term, definition };
+    }
+
+    if (
+      sourceRole === "row" &&
+      element instanceof HTMLTableRowElement &&
+      element.cells.length > 1 &&
+      element.cells.length <= 6
+    ) {
+      const cells = Array.from(element.cells, safeText);
+      if (cells.every((cell) => cell !== undefined))
+        return { kind: "row", cells };
+    }
+  }
+
+  function visibleText(root: Element, limit: number, nodeLimit: number) {
+    let text = "";
+    let visited = 0;
+    const walker = root.ownerDocument.createTreeWalker(
+      root,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (++visited > nodeLimit) return NodeFilter.FILTER_ACCEPT;
+          if (node instanceof Element) {
+            return node.matches(`${privateSelector}, ${valueSelector}, svg`)
+              ? NodeFilter.FILTER_REJECT
+              : NodeFilter.FILTER_SKIP;
+          }
+          return node.parentElement?.checkVisibility({
+            checkOpacity: true,
+            checkVisibilityCSS: true,
+          })
+            ? NodeFilter.FILTER_ACCEPT
+            : NodeFilter.FILTER_SKIP;
+        },
+      },
+    );
+
+    for (
+      let node = walker.nextNode();
+      node && visited <= nodeLimit && text.length <= limit;
+      node = walker.nextNode()
+    ) {
+      text += ` ${(node.nodeValue ?? "").slice(0, limit + 1 - text.length)}`;
+    }
+    return {
+      text: text.trim().replace(/\s+/g, " "),
+      truncated: visited > nodeLimit || text.length > limit,
+    };
   }
 
   if (closest(element, valueSelector)) return { text: "", truncated: false };
-
-  let text = "";
-  let visited = 0;
-
-  const walker = element.ownerDocument.createTreeWalker(
-    element,
-    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-    {
-      acceptNode(node) {
-        if (++visited > 2000) return NodeFilter.FILTER_ACCEPT;
-        if (node instanceof Element) {
-          return node.matches(`${privateSelector}, ${valueSelector}, svg`)
-            ? NodeFilter.FILTER_REJECT
-            : NodeFilter.FILTER_SKIP;
-        }
-        return node.parentElement?.checkVisibility({
-          checkOpacity: true,
-          checkVisibilityCSS: true,
-        })
-          ? NodeFilter.FILTER_ACCEPT
-          : NodeFilter.FILTER_SKIP;
-      },
-    },
-  );
-
-  for (
-    let node = walker.nextNode();
-    node && visited <= 2000 && text.length <= 2048;
-    node = walker.nextNode()
-  ) {
-    text += ` ${(node.nodeValue ?? "").slice(0, 2049 - text.length)}`;
-  }
-
-  return { text: text.trim(), truncated: visited > 2000 || text.length > 2048 };
+  return {
+    ...visibleText(element, 2048, 2000),
+    retainable:
+      !closest(element, historyExcluded) &&
+      !element.querySelector(historyExcluded),
+  };
 }
 
 const utf8 = new TextEncoder();
@@ -311,11 +374,24 @@ export async function readVisibleText(handle: ElementHandle) {
 
   const notice =
     "\n[truncated; use findElements to locate a smaller element, then read its ref with getTextContent]";
-  const text = value.text.replace(/\s+/g, " ");
+  const truncated = value.truncated || utf8Length(value.text) > 2048;
+  const text = truncated
+    ? clipUtf8(value.text, 2048 - utf8Length(notice))
+    : value.text;
 
-  if (!value.truncated && utf8Length(text) <= 2048) return text;
+  return {
+    content: truncated ? text + notice : text,
+    excerpt: value.retainable && text ? { text, truncated } : undefined,
+  };
+}
 
-  const bytes = utf8.encode(text).subarray(0, 2048 - utf8Length(notice));
-
-  return new TextDecoder().decode(bytes).replace(/\uFFFD$/, "") + notice;
+export function clipUtf8(text: string, limit: number): string {
+  let used = 0;
+  let end = 0;
+  for (const char of text) {
+    used += utf8Length(char);
+    if (used > limit) break;
+    end += char.length;
+  }
+  return text.slice(0, end);
 }

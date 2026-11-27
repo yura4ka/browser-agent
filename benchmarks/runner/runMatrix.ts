@@ -13,40 +13,37 @@ const modelOrSiteChangeMs = 10_000;
 
 export function runMatrixCases() {
   const casesBySite = Map.groupBy(
-    benchmarkManifest.cases.filter(
-      ({ seed }) => seeds.has(seed),
-    ),
+    benchmarkManifest.cases.filter(({ seed }) => seeds.has(seed)),
     ({ site }) => site,
   );
 
-  return Array.from(casesBySite)
-    .flatMap(([site, cases]) =>
-      models.flatMap((model) =>
-        cases.map(({ difficulty, seed }) => ({
+  return Array.from(casesBySite).flatMap(([site, cases]) =>
+    models.flatMap((model) =>
+      cases.map(({ difficulty, seed }) => ({
+        model,
+        site,
+        seed,
+        difficulty,
+        label: `${model} / ${site} / ${difficulty} / seed ${seed}`,
+        args: [
+          "--provider",
+          "openrouter",
+          "--model",
           model,
+          "--site",
           site,
-          seed,
+          "--difficulty",
           difficulty,
-          label: `${model} / ${site} / ${difficulty} / seed ${seed}`,
-          args: [
-            "--provider",
-            "openrouter",
-            "--model",
-            model,
-            "--site",
-            site,
-            "--difficulty",
-            difficulty,
-            "--seed",
-            String(seed),
-            "--port",
-            "0",
-            "--timeout-ms",
-            String(timeoutMs),
-          ],
-        })),
-      ),
-    );
+          "--seed",
+          String(seed),
+          "--port",
+          "0",
+          "--timeout-ms",
+          String(timeoutMs),
+        ],
+      })),
+    ),
+  );
 }
 
 async function runMatrix(args: string[]): Promise<number> {

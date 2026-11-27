@@ -123,6 +123,18 @@ function assistantMessage(
   };
 }
 
+function projectedBrowserData(request: ChatRequest, label: string): string[] {
+  return request.messages.flatMap((message) =>
+    message.role === "assistant"
+      ? message.content.flatMap((part) =>
+          part.type === "text" && part.text.startsWith(`[${label}`)
+            ? [part.text.split("\n")[1]]
+            : [],
+        )
+      : [],
+  );
+}
+
 async function createProviderManager(responses: ScriptedResponse[]): Promise<{
   providers: ProviderManager;
   requests: ChatRequest[];
@@ -909,17 +921,14 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
           expect(request.tools?.map(({ name }) => name)).toContain(
             "findElements",
           );
-          const view = request.messages.find(
-            (message) =>
-              message.role === "tool" &&
-              message.toolCallId === "workspace-return-view",
+          expect(
+            projectedBrowserData(
+              request,
+              "Previously observed link destinations",
+            ).join("\n"),
+          ).toContain(
+            '"label":"Coastal Systems: Project Ibis summary","destinationHeading":"Cross-Project Status Digest"',
           );
-          expect(view?.content[1]).toMatchObject({
-            type: "text",
-            text: expect.stringContaining(
-              '"label":"Coastal Systems: Project Ibis summary","destinationHeading":"Cross-Project Status Digest"',
-            ),
-          });
           return click(
             request,
             "queue",
@@ -1052,6 +1061,10 @@ test.each([
       if (part?.type !== "text") throw new Error(`Missing tool result: ${id}`);
       return part.text;
     };
+    const currentData = (request: ChatRequest) =>
+      projectedBrowserData(request, "Current browser data").flatMap(
+        (line) => (JSON.parse(line) as { data: string[] }).data,
+      );
     const search = (callId: string, text: string, snapshotId?: string) => ({
       callId,
       toolName: "findElements",
@@ -1074,7 +1087,11 @@ test.each([
         return calls(search("broad", "Appendix", snapshotId));
       },
       (request) => {
-        expect(text(request, "broad")).toContain('"truncated":true');
+        expect(
+          currentData(request).some((data) =>
+            data.includes('"truncated":true'),
+          ),
+        ).toBe(true);
         return calls({
           callId: "links",
           toolName: "findElements",
@@ -1082,7 +1099,7 @@ test.each([
         });
       },
       (request) => {
-        expect(text(request, "links")).toContain("NO_MATCH");
+        expect(JSON.stringify(request.messages)).toContain("NO_MATCH");
         return calls(search("repeat", " APPENDIX "));
       },
       (request) => {
@@ -1102,10 +1119,10 @@ test.each([
       (request) =>
         calls(
           ...fields.map((_, index) => {
-            const [header, match] = text(
-              request,
-              index === 0 ? "refinement" : `field-${index}`,
-            )
+            const matches = currentData(request).filter((data) =>
+              data.includes('"status":"MATCH"'),
+            );
+            const [header, match] = matches[index]
               .split("\n")
               .map((line) => JSON.parse(line));
             expect(header).toMatchObject({
@@ -1121,8 +1138,8 @@ test.each([
           }),
         ),
       (request) => {
-        for (const [index, [label, value]] of fields.entries()) {
-          expect(text(request, `read-${index}`)).toContain(
+        for (const [label, value] of fields) {
+          expect(JSON.stringify(request.messages)).toContain(
             `The ${label} is ${value}`,
           );
         }
@@ -1165,7 +1182,165 @@ test.each([
   }
 }, 15_000);
 
-test("retries a provider request limit without optional history or recovery permission", async () => {
+test("scripted vendor → invoice → policy replay retains exact facts under a tight request budget", async () => {
+  const pages: Record<string, string> = {
+    "/vendor": `<h1>Vendor profile</h1>
+      <dl>
+        <dt>Active vendor id</dt><dd>VEN-42</dd>
+        <dt>Payment status</dt><dd>Active and eligible</dd>
+        <dt>Default department</dt><dd>Accounts Payable</dd>
+        <dt>Current approver</dt><dd>Riley Chen</dd>
+      </dl>
+      <p>Archived invoice records are not part of this reconciliation.</p>
+      <p hidden>hidden-secret</p><div contenteditable><p>editable-secret</p></div>
+      <form><p>inside-form</p><input value="form-secret"></form>
+      <a href="/invoice">Invoice detail</a>`,
+    "/invoice": `<h1>Invoice detail</h1><table><tbody>
+      <tr><th>Exception status</th><td>Purchase order mismatch</td></tr>
+      </tbody></table><a href="/policy">Read the policy</a>`,
+    "/policy": `<h1>Policy</h1><p>Escalate a mismatch to the designated approver.</p>`,
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) =>
+      new Response(pages[new URL(request.url).pathname], {
+        headers: { "Content-Type": "text/html" },
+      }),
+  });
+  const { PLAYWRIGHT_CHROMIUM_EXECUTABLE } = process.env;
+  const runtime = new BrowserRuntime({
+    headless: true,
+    executablePath:
+      PLAYWRIGHT_CHROMIUM_EXECUTABLE || Bun.which("chromium") || undefined,
+  });
+  const browser = new BrowserService(runtime);
+  const session = createSession();
+  const localConfig = {
+    ...config,
+    preferences: {
+      ...config.preferences,
+      allowedUrls: [new URL("/vendor", server.url).href],
+    },
+  };
+  try {
+    const tabId = value(
+      await browser.createTab(
+        { sessionId: session.id, config: localConfig },
+        new URL("/vendor", server.url).href,
+      ),
+    );
+    const step = (
+      toolName: string,
+      callId: string,
+      args: object = { tabId },
+    ): LLMStreamEvent[] => [
+      {
+        type: "message-complete",
+        message: assistantMessage("", [{ toolName, callId, args }]),
+      },
+    ];
+    const expired: string[] = [];
+    const select = (request: ChatRequest, id: string, role: string) => {
+      const view = request.messages.find(
+        (message) => message.role === "tool" && message.toolCallId === id,
+      );
+      const text = view?.role === "tool" ? view.content[0] : undefined;
+      if (text?.type !== "text") throw new Error(`Missing view: ${id}`);
+      const [{ snapshotId }, ...entries] = text.text
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const ref = entries.find((entry) => entry.role === role)?.ref;
+      expect(typeof ref).toBe("string");
+      expired.push(snapshotId);
+      return { tabId, snapshotId, ref };
+    };
+    const budget = 3000;
+    const { providers, requests } = await createProviderManager([
+      step("getAriaSnapshot", "vendor"),
+      (request) => {
+        expect(
+          projectedBrowserData(request, "Historical browser data").join("\n"),
+        ).toContain("Riley Chen");
+        return step("click", "open-invoice", select(request, "vendor", "link"));
+      },
+      step("getAriaSnapshot", "invoice"),
+      (request) =>
+        step("click", "open-policy", select(request, "invoice", "link")),
+      step("getAriaSnapshot", "policy"),
+      (request) =>
+        step(
+          "getTextContent",
+          "read-policy",
+          select(request, "policy", "paragraph"),
+        ),
+      step("getAriaSnapshot", "policy-refresh"),
+      (request) => {
+        const historical = projectedBrowserData(
+          request,
+          "Historical browser data",
+        ).join("\n");
+        expect(historical).toContain(
+          '"term":"Active vendor id","definition":"VEN-42"',
+        );
+        expect(historical).toContain(
+          '"term":"Current approver","definition":"Riley Chen"',
+        );
+        expect(historical).toContain(
+          '"cells":["Exception status","Purchase order mismatch"]',
+        );
+        expect(historical).toContain(
+          "Escalate a mismatch to the designated approver.",
+        );
+        const serialized = JSON.stringify(request.messages);
+        for (const value of [
+          ...expired,
+          "hidden-secret",
+          "editable-secret",
+          "inside-form",
+          "form-secret",
+          server.url.origin,
+        ])
+          expect(serialized).not.toContain(value);
+        expect(serialized).not.toContain('"toolName":"click"');
+        expect(serialized).not.toContain('"toolName":"getTextContent"');
+        return [
+          { type: "message-complete", message: assistantMessage("Done") },
+        ];
+      },
+    ]);
+    const events = await collectEvents(
+      new Agent(
+        providers,
+        createBrowserToolManager(),
+        new ContextManager({ requestBytes: budget }),
+        browser,
+      ).runTurn(
+        { session, config: localConfig, maxIterations: 10 },
+        userMessage("Read the vendor, invoice, and policy."),
+      ),
+    );
+    expect(events.at(-1)).toEqual({ type: "done" });
+    expect(requests).toHaveLength(8);
+    for (const request of requests)
+      expect(
+        Buffer.byteLength(JSON.stringify(request.messages)),
+      ).toBeLessThanOrEqual(budget);
+    expect(JSON.stringify(events)).not.toContain('"source":');
+    expect(JSON.stringify(session.turns[0].messages)).not.toContain(
+      "Historical browser data",
+    );
+  } finally {
+    const context = await runtime.ensureContext();
+    if (context.ok) await context.value.browser()?.close();
+    server.stop(true);
+  }
+}, 15_000);
+
+test.each([
+  false,
+  true,
+])("request-limit retry uses only accepted, still-current verification evidence (invalidated: %s)", async (invalidated) => {
   const tabId = "tab-aaaaa";
   let revision = 0;
   let attempts = 0;
@@ -1223,7 +1398,10 @@ test("retries a provider request limit without optional history or recovery perm
   const { providers, requests } = await createProviderManager([
     call("click", "attempt"),
     call("getAriaSnapshot", "verify"),
-    limited,
+    () => {
+      if (invalidated) revision++;
+      return limited;
+    },
     call("click", "premature"),
     limited,
     limited,
@@ -1243,16 +1421,24 @@ test("retries a provider request limit without optional history or recovery perm
     ),
   );
   expect(JSON.stringify(requests[2].messages)).toContain("Recovery evidence");
-  expect(requests[3].messages).toEqual([
-    { role: "system", content: session.systemPrompt },
-    user,
-  ]);
-  expect(JSON.stringify(requests[4].messages)).toContain("VERIFY_REQUIRED");
-  expect(requests).toHaveLength(5);
-  expect(attempts).toBe(1);
+  expect(requests[3].messages[0]).toEqual({
+    role: "system",
+    content: session.systemPrompt,
+  });
+  expect(requests[3].messages).toContain(user);
+  const retry = JSON.stringify(requests[3].messages);
+  expect(retry).toContain("needs verification");
+  expect(retry).not.toContain("Recent browser outcome");
+  if (invalidated) {
+    expect(retry).not.toContain("Recovery evidence");
+    expect(JSON.stringify(requests[4].messages)).toContain("VERIFY_REQUIRED");
+  } else expect(retry).toContain("Recovery evidence");
+  expect(attempts).toBe(invalidated ? 1 : 2);
   expect(events.at(-1)).toMatchObject({
     type: "error",
-    error: expect.stringContaining("rejected the loop recovery context"),
+    error: expect.stringContaining(
+      "required recovery and verification context",
+    ),
   });
 });
 

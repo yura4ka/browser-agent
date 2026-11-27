@@ -5,10 +5,10 @@ import { runMatrixCases } from "./runMatrix";
 
 test("runs every selected case for each site before moving to the next site", () => {
   const matrix = runMatrixCases();
-  expect(matrix).toHaveLength(108);
-  expect(new Set(matrix.map(({ label }) => label)).size).toBe(108);
+  expect(new Set(matrix.map(({ label }) => label)).size).toBe(matrix.length);
 
   const sites = [
+    "information-retrieval",
     "long-context",
     "complex-form",
     "invoice-reconciliation",

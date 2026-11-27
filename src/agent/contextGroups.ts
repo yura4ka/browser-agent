@@ -1,26 +1,26 @@
 import type {
   AssistantMessage,
   CanonicalMessage,
+  ToolCall,
   ToolResultMessage,
   UserMessage,
 } from "@/core/messages";
+import { Result } from "@/core/Result";
 import type {
   BrowserEvidence,
   ObservationState,
 } from "@/services/browser/evidence";
-import { isRecoverySnapshot } from "@/services/browser/evidence";
-import { browserTabId, isBrowserMutation } from "./browserCalls";
+import {
+  elementTargetArgsSchema,
+  findElementsArgsSchema,
+  observationArgsSchema,
+  screenshotOptionsSchema,
+} from "@/tools/tools/browser/schemas";
+import { isBrowserMutation } from "./browserCalls";
 
-type Batch = {
+export type Batch = {
   message: UserMessage | AssistantMessage;
   results: ToolResultMessage[];
-};
-
-type BrowserContext = {
-  evidence: ReadonlyMap<ToolResultMessage, BrowserEvidence>;
-  lookup: (tabId: string) => ObservationState | undefined;
-  activeTab?: string;
-  recoveryTabs?: ReadonlySet<string>;
 };
 
 const observations = new Set([
@@ -32,8 +32,13 @@ const observations = new Set([
   "listTabs",
 ]);
 
-function isBrowserCall(name: string) {
-  return observations.has(name) || isBrowserMutation(name) || name === "newTab";
+export function isBrowserCall(name: string) {
+  return (
+    observations.has(name) ||
+    isBrowserMutation(name) ||
+    name === "newTab" ||
+    name === "getNavigationPolicy"
+  );
 }
 
 export function completeBatches(
@@ -61,7 +66,7 @@ export function completeBatches(
       if (expected.get(result.toolCallId) === result.toolName) {
         duplicate ||= results.has(result.toolCallId);
         results.set(result.toolCallId, result);
-      }
+      } else duplicate = true;
       result = messages[index + 1];
     }
 
@@ -84,9 +89,9 @@ export function completeBatches(
   return output;
 }
 
-function liveEvidence(
+export function isLiveEvidence(
   evidence: BrowserEvidence,
-  lookup: BrowserContext["lookup"],
+  lookup: (tabId: string) => ObservationState | undefined,
 ): boolean {
   if (evidence.purpose === "tabs")
     return evidence.tabIds.every((tabId) => !!lookup(tabId));
@@ -101,95 +106,87 @@ function liveEvidence(
   );
 }
 
-export function projectBatches(
-  history: Batch[],
-  current: Batch[],
-  input: BrowserContext,
-) {
-  const batches = [...history, ...current];
+export function replayableCall(
+  call: ToolCall,
+  live?: BrowserEvidence,
+): ToolCall | undefined {
+  const args =
+    typeof call.args === "string"
+      ? Result.wrap(() => JSON.parse(call.args as string))
+      : Result.Ok(call.args);
+  if (
+    !args.ok ||
+    !args.value ||
+    typeof args.value !== "object" ||
+    Array.isArray(args.value)
+  )
+    return;
+  if (!isBrowserCall(call.toolName)) return call;
+  // Represent the actual parsed arguments, not a synthetic call. The raw JSON
+  // string may contain shadowed properties that dispatch never saw.
+  const replay = { ...call, args: args.value };
+  if (call.toolName === "getNavigationPolicy" || call.toolName === "listTabs") {
+    if (
+      (call.toolName === "getNavigationPolicy" || live?.purpose === "tabs") &&
+      Object.keys(args.value).length === 0
+    )
+      return replay;
+    return;
+  }
+  if (!live || !("tabId" in live)) return;
+
+  const schema =
+    call.toolName === "getAriaSnapshot"
+      ? observationArgsSchema
+      : call.toolName === "findElements"
+        ? findElementsArgsSchema
+        : call.toolName === "getTextContent" ||
+            call.toolName === "inspectElement"
+          ? elementTargetArgsSchema
+          : call.toolName === "screenshot"
+            ? screenshotOptionsSchema
+            : undefined;
+  const parsed = schema?.safeParse(args.value);
+  if (!parsed?.success || parsed.data.tabId !== live.tabId) return;
+  if (
+    "snapshotId" in parsed.data &&
+    parsed.data.snapshotId !== undefined &&
+    parsed.data.snapshotId !== live.snapshotId
+  )
+    return;
+  if ("text" in parsed.data && parsed.data.text !== undefined) return;
+  return replay;
+}
+
+export function uniqueCallIds(groups: CanonicalMessage[][]): void {
   const originals = new Set(
-    batches.flatMap(({ results }) =>
-      results.map(({ toolCallId }) => toolCallId),
+    groups.flatMap((group) =>
+      group.flatMap((message) =>
+        message.role === "assistant"
+          ? (message.toolCalls?.map(({ callId }) => callId) ?? [])
+          : [],
+      ),
     ),
   );
-  const usedIds = new Set<string>();
-  const states = new Map<string, ObservationState | undefined>();
-
-  const lookup = (tabId: string) => {
-    if (!states.has(tabId)) states.set(tabId, input.lookup(tabId));
-    return states.get(tabId);
-  };
-
-  return batches.map((batch, index) => {
-    const current = index >= history.length;
-    let priority = current ? 1 : 0;
-    let message = {
-      ...batch.message,
-      content: batch.message.content.filter((part) => part.type === "text"),
+  const used = new Set<string>();
+  groups.forEach((group, index) => {
+    const message = group[0];
+    if (message?.role !== "assistant" || !message.toolCalls?.length) return;
+    const replacement: AssistantMessage = {
+      ...message,
+      toolCalls: message.toolCalls.map((call, i) => {
+        let callId = call.callId;
+        if (used.has(callId) || !/^[\w-]{1,128}$/.test(callId)) {
+          callId = `call_projected_${index}_${i}`;
+          while (originals.has(callId) || used.has(callId)) callId += "_";
+          const result = group[i + 1];
+          if (result?.role === "tool")
+            group[i + 1] = { ...result, toolCallId: callId };
+        }
+        used.add(callId);
+        return { ...call, callId };
+      }),
     };
-    const results = [...batch.results];
-
-    const payloads = results.map((result) => {
-      if (!current && result.toolName === "getNavigationPolicy")
-        return undefined;
-
-      const evidence = input.evidence.get(result);
-      const live =
-        evidence && liveEvidence(evidence, lookup) ? evidence : undefined;
-
-      if (live && live.purpose !== "screenshot") {
-        priority = Math.max(
-          priority,
-          isRecoverySnapshot(live) && input.recoveryTabs?.has(live.tabId)
-            ? 5
-            : "tabId" in live && live.tabId === input.activeTab
-              ? 4
-              : 3,
-        );
-      }
-
-      if (current && (!result.success || !observations.has(result.toolName))) {
-        priority = Math.max(priority, 2);
-      }
-
-      if (result.success && observations.has(result.toolName) && !live)
-        return undefined;
-
-      return { result, live };
-    });
-
-    if (message.role === "assistant" && message.toolCalls?.length) {
-      message = {
-        ...message,
-        content: message.toolCalls.some(({ toolName }) =>
-          isBrowserCall(toolName),
-        )
-          ? []
-          : message.content,
-        toolCalls: message.toolCalls.map((call, i) => {
-          let callId = call.callId;
-          if (usedIds.has(callId) || !/^[\w-]{1,128}$/.test(callId)) {
-            callId = `call_projected_${index}_${i}`;
-            while (originals.has(callId)) callId += "_";
-            results[i] = { ...results[i], toolCallId: callId };
-            const payload = payloads[i];
-            if (payload) payload.result = results[i];
-          }
-          usedIds.add(callId);
-          if (!isBrowserCall(call.toolName)) return { ...call, callId };
-
-          // Replayed browser calls describe past work, not executable arguments.
-          // Allowlist the tab target; never copy refs, submitted values or URLs.
-          const tabId = browserTabId(call);
-          return {
-            ...call,
-            callId,
-            args: tabId && lookup(tabId) ? { tabId } : {},
-          };
-        }),
-      };
-    }
-
-    return { index, message, results, payloads, priority };
+    group[0] = replacement;
   });
 }

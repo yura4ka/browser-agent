@@ -7,6 +7,7 @@ import {
   elementSearchKey,
   observationHeading,
   renderObservation,
+  sourceHeading,
   staleRef,
 } from "./BrowserObservations";
 import { BrowserPolicy } from "./BrowserPolicy";
@@ -244,7 +245,22 @@ export class BrowserService {
         report?.({
           ...(search
             ? { purpose: "search", queryKey: elementSearchKey(search) }
-            : { purpose: "snapshot" }),
+            : {
+                purpose: "snapshot",
+                source: {
+                  kind:
+                    observation.wholePage && !scope ? "overview" : "focused",
+                  documentId: this.observations.documentId(page),
+                  routeKey: Bun.hash(page.url()),
+                  heading:
+                    scope?.entry.role === "heading" &&
+                    scope.sourceFact?.kind === "paragraph"
+                      ? scope.sourceFact.text
+                      : sourceHeading(observation),
+                  facts: result.value.facts,
+                  truncated: result.value.truncated,
+                },
+              }),
           tabId: tab.id,
           revision: this.observations.revision(page),
           snapshotId: observation.id,
@@ -317,7 +333,13 @@ export class BrowserService {
     input: ElementTarget,
     report?: ReportBrowserEvidence,
   ) {
-    return this.readElement(session, input, inspectElement, "element", report);
+    return this.readElement(
+      session,
+      input,
+      inspectElement,
+      "control-state",
+      report,
+    );
   }
 
   async getTextContent(
@@ -325,7 +347,13 @@ export class BrowserService {
     input: ElementTarget,
     report?: ReportBrowserEvidence,
   ) {
-    return this.readElement(session, input, readVisibleText, "element", report);
+    return this.readElement(
+      session,
+      input,
+      readVisibleText,
+      "document-text",
+      report,
+    );
   }
 
   async screenshot(
@@ -550,8 +578,10 @@ export class BrowserService {
   private async readElement(
     session: BrowserSessionContext,
     input: ElementTarget,
-    read: (element: ElementHandle) => Promise<string | null>,
-    purpose: "element" | "screenshot",
+    read: (
+      element: ElementHandle,
+    ) => Promise<string | Awaited<ReturnType<typeof readVisibleText>>>,
+    purpose: "control-state" | "screenshot" | "document-text",
     report?: ReportBrowserEvidence,
   ) {
     return this.withElement(session, input, async (element, recheck, tab) => {
@@ -560,11 +590,34 @@ export class BrowserService {
       if (!current.ok) return current;
 
       if (result.ok && result.value !== null) {
-        report?.({
-          purpose,
+        const origin = {
           tabId: tab.id,
           revision: this.observations.revision(tab.page),
           snapshotId: input.snapshotId,
+        };
+        if (typeof result.value !== "string") {
+          const { content, excerpt } = result.value;
+          const observation = this.observations.latest(
+            tab.page,
+            session.sessionId,
+          );
+          report?.({
+            ...origin,
+            purpose: "document-text",
+            source: excerpt && {
+              kind: "text",
+              documentId: this.observations.documentId(tab.page),
+              routeKey: Bun.hash(tab.page.url()),
+              heading: observation && sourceHeading(observation),
+              facts: [{ kind: "excerpt", text: excerpt.text }],
+              truncated: excerpt.truncated,
+            },
+          });
+          return Result.Ok(content);
+        }
+        report?.({
+          ...origin,
+          purpose,
         });
         return Result.Ok(result.value);
       }

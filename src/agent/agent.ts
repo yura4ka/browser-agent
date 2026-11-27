@@ -11,17 +11,17 @@ import type { TaskCheckpoint } from "@/core/taskCheckpoint";
 import type { ProviderManager } from "@/providers/ProviderManager";
 import type { LLMUsage, SelectedModel } from "@/providers/types";
 import type { BrowserService } from "@/services/browser/BrowserService";
-import type { BrowserEvidence } from "@/services/browser/evidence";
 import type { ToolManager } from "@/tools/ToolManager";
 import type { ToolResult } from "@/tools/types";
 import type { ContextManager } from "./ContextManager";
 import { continuationCheckpoint, TurnCheckpoint } from "./TurnCheckpoint";
+import { messageBytes, TurnEvidence } from "./TurnEvidence";
 import { TurnToolRecovery } from "./TurnToolRecovery";
 import type { AgentDeps, AgentEvent } from "./types";
 
 const DEFAULT_MAX_ITERATIONS = 100;
 const REQUIRED_REQUEST_LIMIT =
-  "The provider rejected the saved prompt and current request (including attachments) because they exceed its request limit.";
+  "The provider rejected the request at its size limit. Stopped rather than dropping the saved prompt, user request, or required recovery and verification context.";
 
 class RequestLimitError extends Error {}
 
@@ -63,7 +63,7 @@ export class Agent {
       previous?.pending.map(({ tabId }) => tabId),
     );
 
-    const evidence = new Map<ToolResultMessage, BrowserEvidence>();
+    const evidence = new TurnEvidence();
 
     const finish = (
       status: AgentTurnStatus,
@@ -90,7 +90,12 @@ export class Agent {
         }
 
         const loopRecovery = recovery.handoff;
-        const projection = this.context.buildContext({
+        const withheldTools = new Set(
+          loopRecovery.flatMap(({ withheldTool }) =>
+            withheldTool ? [withheldTool] : [],
+          ),
+        );
+        const input = {
           session: deps.session,
           newMessage: message,
           turnMessages,
@@ -98,9 +103,11 @@ export class Agent {
           lookup,
           activeTab: checkpoint.activeTab,
           checkpoint: checkpoint.snapshot(),
-          refreshRequired: recovery.needsVerification,
+          verification: recovery.verificationSnapshots,
           loopRecovery,
-        });
+          withheldTools,
+        };
+        const projection = this.context.buildContext(input);
 
         if (!projection.ok) {
           finish("failed", projection.error.message);
@@ -113,36 +120,34 @@ export class Agent {
           selected,
           deps,
           projection.value.messages,
-          loopRecovery.flatMap(({ withheldTool }) =>
-            withheldTool ? [withheldTool] : [],
-          ),
+          withheldTools,
         );
 
         if (
           !assistantResult.ok &&
           assistantResult.error instanceof RequestLimitError
         ) {
-          if (
-            loopRecovery.length === 0 &&
-            projection.value.messages.length > 2 &&
-            !deps.signal?.aborted
-          ) {
-            recoverySnapshots = new Map();
-            assistantResult = yield* this.streamAssistantMessage(
-              selected,
-              deps,
-              [{ role: "system", content: deps.session.systemPrompt }, message],
-            );
+          if (!deps.signal?.aborted) {
+            const tighter = this.context.buildContext(input, "tight");
+            if (!tighter.ok) assistantResult = tighter;
+            else if (
+              messageBytes(tighter.value.messages) <
+              messageBytes(projection.value.messages)
+            ) {
+              recoverySnapshots = tighter.value.recoverySnapshots;
+              assistantResult = yield* this.streamAssistantMessage(
+                selected,
+                deps,
+                tighter.value.messages,
+                withheldTools,
+              );
+            }
           }
           if (
             !assistantResult.ok &&
             assistantResult.error instanceof RequestLimitError
           ) {
-            assistantResult = Result.fromCanonical(
-              loopRecovery.length
-                ? "The provider rejected the loop recovery context. Stopped rather than retrying without the recovery guidance."
-                : REQUIRED_REQUEST_LIMIT,
-            );
+            assistantResult = Result.fromCanonical(REQUIRED_REQUEST_LIMIT);
           }
         }
 
@@ -210,8 +215,8 @@ export class Agent {
           turnMessages.push(toolMessage);
           checkpoint.record(toolCall, toolResult);
 
-          const { evidence: browserEvidence, ...publicResult } = toolResult;
-          if (browserEvidence) evidence.set(toolMessage, browserEvidence);
+          evidence.record(toolMessage, toolResult);
+          const { evidence: _browserEvidence, ...publicResult } = toolResult;
           yield {
             type: "tool-result",
             callId: toolCall.callId,
@@ -248,7 +253,7 @@ export class Agent {
     selected: SelectedModel,
     deps: AgentDeps,
     messages: CanonicalMessage[],
-    withheldTools: readonly string[] = [],
+    withheldTools: ReadonlySet<string>,
   ): AsyncGenerator<
     AgentEvent,
     Result<
@@ -264,7 +269,7 @@ export class Agent {
         messages,
         tools: this.tools
           .getTools()
-          .filter(({ name }) => !withheldTools.includes(name)),
+          .filter(({ name }) => !withheldTools.has(name)),
         sessionId: deps.session.id,
       },
       { config: deps.config, registrationKey: selected.registrationKey },

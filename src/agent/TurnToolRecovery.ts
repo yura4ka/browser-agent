@@ -111,8 +111,10 @@ export class TurnToolRecovery {
     for (const tabId of this.resumed) this.verify.set(tabId, {});
   }
 
-  get needsVerification(): boolean {
-    return this.verify.size > 0;
+  get verificationSnapshots(): ReadonlyMap<string, string | undefined> {
+    return new Map(
+      [...this.verify].map(([tabId, pending]) => [tabId, pending.refreshed]),
+    );
   }
 
   get handoff() {

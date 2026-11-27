@@ -5,6 +5,22 @@ export type ObservationState = {
 
 type EvidenceOrigin = ObservationState & { tabId: string };
 
+export type SourceFact =
+  | { kind: "excerpt" | "paragraph"; text: string }
+  | { kind: "definition"; term: string; definition: string }
+  | { kind: "row"; cells: string[] };
+
+export type SourceRead = {
+  kind: "overview" | "focused" | "text";
+  // Internal main-frame document identity; never serialize this in a request.
+  documentId: number;
+  // Allows exact deduplication across reloads/revisits, not target validation.
+  routeKey?: bigint;
+  heading?: string;
+  facts: SourceFact[];
+  truncated: boolean;
+};
+
 export type BrowserEvidence =
   | { purpose: "tabs"; tabIds: string[] }
   | (EvidenceOrigin & {
@@ -14,13 +30,17 @@ export type BrowserEvidence =
       documentUrl: string;
       signature?: bigint;
       heading?: string;
-    } & ({ purpose: "snapshot" } | { purpose: "search"; queryKey: string }))
+    } & (
+        | { purpose: "snapshot"; source?: SourceRead }
+        | { purpose: "search"; queryKey: string }
+      ))
   | (EvidenceOrigin & {
       purpose: "search-miss";
       snapshotId: string;
       queryKey: string;
     })
-  | (EvidenceOrigin & { purpose: "element" })
+  | (EvidenceOrigin & { purpose: "control-state" })
+  | (EvidenceOrigin & { purpose: "document-text"; source?: SourceRead })
   | (EvidenceOrigin & { purpose: "screenshot"; viewportSignature?: bigint })
   | (EvidenceOrigin & {
       purpose: "navigation";
