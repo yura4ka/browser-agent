@@ -13,6 +13,11 @@ The AI Agent that operates a real browser in full view of the user and performs 
   * New tab creation restricted to a configured search engine
 - Session persistence
 
+**MVP limitation:** Accessibility snapshots, element search, and element
+actions only support the main page. Content inside iframes may be visible in the
+browser or in screenshots, but the agent cannot find or act on elements inside
+them.
+
 ## How to run
 
 To install dependencies:
@@ -26,6 +31,12 @@ To run:
 ```bash
 bun run index.ts
 ```
+
+To diagnose stale snapshots or `VERIFY_REQUIRED` errors, run with
+`BROWSER_AGENT_DEBUG=1 bun run index.ts`. Timestamped JSON logs on stderr include
+tab IDs, snapshot revisions, main-frame versus subframe events, query-only URL
+change flags, and why verification blocked an action. They do not include URL
+strings, page content, or tool arguments.
 
 ## ChatGPT Plan
 
