@@ -84,7 +84,7 @@ test("exact UTF-8 caps leave room for multiple sources; focused and explicit rea
     ingest(
       store,
       {
-        kind: id === 1 ? "text" : id === 2 ? "focused" : "overview",
+        kind: id === 1 ? "section" : id === 2 ? "focused" : "overview",
         documentId: id,
         heading: "界".repeat(120),
         facts: [excerpt(`${id}: ${'💡界"\\'.repeat(400)}`)],

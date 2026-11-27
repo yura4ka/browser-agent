@@ -8,6 +8,15 @@ export const elementTargetArgsSchema = tabIdArgsSchema.extend({
   ref: id,
 });
 
+export const textReadArgsSchema = elementTargetArgsSchema.extend({
+  mode: z
+    .enum(["element", "section"])
+    .optional()
+    .describe(
+      "Defaults to element. Section requires a heading ref and reads the following section in the same region.",
+    ),
+});
+
 const scopeArgsSchema = tabIdArgsSchema.extend({
   snapshotId: id
     .optional()

@@ -3,6 +3,9 @@ import type { BrowserContext } from "playwright";
 import type { Result } from "@/core/Result";
 import { ToolFailure } from "@/core/toolFailure";
 import { createBrowserToolManager } from "@/tools/tools/browser";
+import { selectBenchmarkCase } from "../../../benchmarks/scenarios/manifest";
+import { getIncidentRcaVariant } from "../../../benchmarks/scenarios/variants";
+import { startBenchmarkServer } from "../../../benchmarks/server/serveBenchmark";
 import { BrowserRuntime } from "./BrowserRuntime";
 import { BrowserService } from "./BrowserService";
 import type { BrowserEvidence } from "./evidence";
@@ -39,6 +42,9 @@ function observation(result: Result<string>) {
     ref?: string;
     name?: string;
     next?: string;
+    nearbyText?: string;
+    sharedNearbyText?: string;
+    heading?: string;
   }[] = lines;
   return {
     text,
@@ -93,6 +99,394 @@ describe("browser ref contract", () => {
     value(browser.grantTabToSession(first.sessionId, tabId));
     return { page, tabId };
   }
+
+  test.each([
+    "easy",
+    "hard",
+  ] as const)("reads the final RCA checkpoint in one bounded section read (%s)", async (difficulty) => {
+    const benchmarkCase = selectBenchmarkCase({
+      site: "incident-rca",
+      difficulty,
+      seed: 0,
+    });
+    if (!benchmarkCase) throw new Error("Missing timeline fixture");
+    const server = startBenchmarkServer({ benchmarkCase, port: 0 });
+    const { page, tabId } = await fixture("");
+    try {
+      await page.goto(new URL("/timeline", server.entryUrl).href);
+      const overview = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      const heading = observation(
+        await browser.findElements(first, {
+          tabId,
+          snapshotId: overview.snapshotId,
+          role: "heading",
+          text: "Final RCA checkpoint",
+        }),
+      );
+      const target = {
+        tabId,
+        snapshotId: heading.snapshotId,
+        ref: heading.byName("Final RCA checkpoint"),
+        mode: "section" as const,
+      };
+      const reports: BrowserEvidence[] = [];
+      const text = value(
+        await browser.getTextContent(first, target, (evidence) => {
+          reports.push(evidence);
+        }),
+      );
+      const expected = getIncidentRcaVariant(0);
+      for (const fact of [
+        expected.startTime,
+        expected.mitigationTime,
+        expected.affectedServiceLabel,
+        expected.rootCauseLabel,
+        expected.rootCauseCode,
+        expected.followUpOwner,
+      ])
+        expect(text).toContain(fact);
+      expect(text).not.toContain("Post-diagnosis chatter");
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048);
+      expect(reports).toEqual([
+        expect.objectContaining({
+          purpose: "document-text",
+          source: expect.objectContaining({
+            kind: "section",
+            heading: "Final RCA checkpoint",
+            facts: [{ kind: "excerpt", text }],
+            truncated: false,
+          }),
+        }),
+      ]);
+      expect(overview.entries.some(({ role }) => role === "navigation")).toBe(
+        true,
+      );
+      value(
+        await browser.click(first, {
+          tabId,
+          snapshotId: overview.snapshotId,
+          ref: overview.byName("Back"),
+        }),
+      );
+      expect(new URL(page.url()).pathname).toBe("/workspace");
+    } finally {
+      await page.close();
+      server.stop();
+    }
+  });
+
+  test("finds the hard invoice Supplier key textbox by nearby text", async () => {
+    const benchmarkCase = selectBenchmarkCase({
+      site: "invoice-reconciliation",
+      difficulty: "hard",
+      seed: 0,
+    });
+    if (!benchmarkCase) throw new Error("Missing invoice fixture");
+    const server = startBenchmarkServer({ benchmarkCase, port: 0 });
+    const { page, tabId } = await fixture("");
+    try {
+      await page.goto(new URL("/invoices/target", server.entryUrl).href);
+      const match = observation(
+        await browser.findElements(first, {
+          tabId,
+          text: "Supplier key",
+          role: "textbox",
+        }),
+      );
+      expect(match.status).toBe("MATCH");
+      const [control] = match.entries;
+      expect(control).toMatchObject({
+        role: "textbox",
+        nearbyText: "Supplier key",
+      });
+      expect(control?.name).toBeUndefined();
+      if (!control?.ref) throw new Error("No textbox ref");
+      expect(await page.getByRef(control.ref).getAttribute("name")).toBe(
+        "vendorId",
+      );
+      expect(match.entries[0]?.heading).toBe("Reconciliation submission");
+    } finally {
+      await page.close();
+      server.stop();
+    }
+  });
+
+  test("surfaces a shared nearby label without treating it as a control name", async () => {
+    const { page, tabId } = await fixture(`
+      <main>
+        <div><span>Shared label</span><input><input></div>
+        <div><span hidden>Hidden label</span><input></div>
+        <div><span contenteditable>Editable label</span><input></div>
+        <div><span>Different wrapper</span></div><input>
+      </main>`);
+    try {
+      const matches = observation(
+        await browser.findElements(first, {
+          tabId,
+          role: "textbox",
+          text: "Shared label",
+        }),
+      );
+      expect(matches.status).toBe("AMBIGUOUS_TARGET");
+      expect(matches.next).toContain("does not identify a unique control");
+      expect(matches.entries).toHaveLength(2);
+      for (const control of matches.entries) {
+        expect(control.sharedNearbyText).toBe("Shared label");
+        expect(control.nearbyText).toBeUndefined();
+        expect(control.name).toBeUndefined();
+      }
+      for (const text of [
+        "Hidden label",
+        "Editable label",
+        "Different wrapper",
+      ]) {
+        expect(
+          failure(
+            await browser.findElements(first, {
+              tabId,
+              role: "textbox",
+              text,
+            }),
+          ),
+        ).toBe("NO_MATCH");
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("reads the right region and preserves inline text without leaking hidden or editable data", async () => {
+    const { page, tabId } = await fixture(`
+      <main aria-label="Primary">
+        <p>Use the Checkpoint below.</p><h2>Checkpoint</h2>
+        <p>Start: <strong>09:12</strong>.</p>
+        <h3>Details</h3><div>Owner: <span>Mara Vale</span>.</div>
+        <p hidden>Hidden secret</p><p style="display:none">Invisible secret</p>
+        <p>Public text <span contenteditable>Editable secret</span>and <input value="Live secret">more.</p>
+        <aside aria-label="Other landmark"><h2>Checkpoint</h2><p>Unrelated secret</p></aside>
+        <p>End of first checkpoint.</p>
+        <h2>Checkpoint</h2><p>Different checkpoint.</p>
+      </main>`);
+    try {
+      const matches = observation(
+        await browser.findElements(first, { tabId, text: "Checkpoint" }),
+      );
+      expect(matches.status).toBe("AMBIGUOUS_TARGET");
+      expect(matches.entries[0]?.role).toBe("heading");
+      const [firstHeading, otherLandmark, lastHeading] = matches.entries.filter(
+        ({ role }) => role === "heading",
+      );
+      const target = {
+        tabId,
+        snapshotId: matches.snapshotId,
+        ref: firstHeading?.ref ?? "",
+      };
+      const read = value(
+        await browser.getTextContent(first, { ...target, mode: "section" }),
+      );
+      expect(read).toBe(
+        "Start: 09:12.\nDetails\nOwner: Mara Vale.\nPublic text and more.\nEnd of first checkpoint.",
+      );
+      expect(value(await browser.getTextContent(first, target))).toBe(
+        "Checkpoint",
+      );
+      expect(
+        value(
+          await browser.getTextContent(first, {
+            ...target,
+            ref: otherLandmark?.ref ?? "",
+            mode: "section",
+          }),
+        ),
+      ).toBe("Unrelated secret");
+      expect(
+        value(
+          await browser.getTextContent(first, {
+            ...target,
+            ref: lastHeading?.ref ?? "",
+            mode: "section",
+          }),
+        ),
+      ).toBe("Different checkpoint.");
+      const nonHeading =
+        matches.entries.find(({ role }) => role === "paragraph")?.ref ?? "";
+      expect(
+        failure(
+          await browser.getTextContent(first, {
+            ...target,
+            ref: nonHeading,
+            mode: "section",
+          }),
+        ),
+      ).toBe("NOT_ACTIONABLE");
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("caps section bytes, blocks and nodes and does not expand a partial capture", async () => {
+    const { page, tabId } = await fixture(`<main>
+      <h2>Bytes</h2><p>First complete block</p><p>${"🦉".repeat(600)}</p><p>Not returned</p>
+      <h2>Blocks</h2>${Array.from({ length: 55 }, (_, i) => `<p>Block ${i + 1}</p>`).join("")}
+      <h2>Nodes</h2><p>Before hidden nodes</p>
+      <div>${"<span hidden>Hidden text</span>".repeat(2001)}</div><p>Beyond node budget</p>
+      <h2>End</h2>
+    </main>`);
+    try {
+      const snapshot = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      for (const label of ["Bytes", "Blocks", "Nodes"]) {
+        const text = value(
+          await browser.getTextContent(first, {
+            tabId,
+            snapshotId: snapshot.snapshotId,
+            ref: snapshot.byName(label),
+            mode: "section",
+          }),
+        );
+        expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048);
+        expect(text).toContain("findElements");
+        if (label === "Bytes") {
+          expect(text).toStartWith(
+            "First complete block\n[Section truncated: bytes.",
+          );
+          expect(text).not.toContain("Not returned");
+        } else if (label === "Blocks") {
+          expect(text).toContain(
+            "Block 48\n[Section truncated: nodes or blocks.",
+          );
+          expect(text).not.toContain("Block 49");
+        } else {
+          expect(text).toContain("[Section truncated: nodes or blocks.");
+          expect(text).not.toMatch(/Hidden text|Beyond node budget/);
+        }
+      }
+      await page.setContent(
+        `<main><h2>Partial</h2>${"<p>Filler</p>".repeat(650)}<h2>Omitted boundary</h2></main>`,
+      );
+      const partial = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      expect(partial.next).toContain("Capture limit reached");
+      expect(
+        failure(
+          await browser.getTextContent(first, {
+            tabId,
+            snapshotId: partial.snapshotId,
+            ref: partial.byName("Partial"),
+            mode: "section",
+          }),
+        ),
+      ).toBe("NOT_ACTIONABLE");
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("keeps late navigation and controls even when the heading index is clipped", async () => {
+    const { page, tabId } = await fixture(`<main>
+      <h1>Overview</h1>
+      ${Array.from({ length: 100 }, (_, i) => `<section><h2>Heading ${i}</h2><p>Noise</p></section>`).join("")}
+      <nav><a href="#workspace">Return to workspace</a></nav><button>Action</button>
+    </main>`);
+    try {
+      const snapshot = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      expect(snapshot.byName("Return to workspace")).toBeTruthy();
+      expect(snapshot.byName("Action")).toBeTruthy();
+      expect(snapshot.text).not.toContain('"Heading 99"');
+      expect(snapshot.next).toContain("continue the heading index");
+      const last = observation(
+        await browser.findElements(first, {
+          tabId,
+          snapshotId: snapshot.snapshotId,
+          text: "Heading 99",
+          role: "heading",
+        }),
+      );
+      expect(last.byName("Heading 99")).toBeTruthy();
+    } finally {
+      await page.close();
+    }
+  });
+
+  test.each([
+    "navigation",
+    "detachment",
+    "revocation",
+  ] as const)("rejects section reads interrupted by %s without reporting evidence", async (interruption) => {
+    const { page, tabId } = await fixture(
+      "<main><h2>Checkpoint</h2><p>Old document facts</p><h2>End</h2></main>",
+    );
+    try {
+      const snapshot = observation(
+        await browser.getAriaSnapshot(first, { tabId }),
+      );
+      const getByRef = page.getByRef.bind(page);
+      const intercept = spyOn(page, "getByRef").mockImplementationOnce(
+        (ref) => {
+          const locator = getByRef(ref);
+          const elementHandle = locator.elementHandle.bind(locator);
+          spyOn(locator, "elementHandle").mockImplementationOnce(
+            async (options) => {
+              const handle = await elementHandle(options);
+              const evaluate = handle.evaluate.bind(handle);
+              spyOn(handle, "evaluate").mockImplementationOnce(
+                async (...args: Parameters<typeof handle.evaluate>) => {
+                  const result = await evaluate(...args);
+                  switch (interruption) {
+                    case "navigation":
+                      await page.goto("about:blank?interrupted-section");
+                      break;
+                    case "detachment":
+                      await page
+                        .locator("h2")
+                        .first()
+                        .evaluate((heading) => heading.remove());
+                      break;
+                    case "revocation":
+                      value(
+                        browser.revokeTabFromSession(first.sessionId, tabId),
+                      );
+                      break;
+                  }
+                  return result;
+                },
+              );
+              return handle;
+            },
+          );
+          return locator;
+        },
+      );
+      const reports: BrowserEvidence[] = [];
+      try {
+        expect(
+          failure(
+            await browser.getTextContent(
+              first,
+              {
+                tabId,
+                snapshotId: snapshot.snapshotId,
+                ref: snapshot.byName("Checkpoint"),
+                mode: "section",
+              },
+              (evidence) => reports.push(evidence),
+            ),
+          ),
+        ).toBe(interruption === "revocation" ? "ACCESS_DENIED" : "STALE_REF");
+        expect(reports).toEqual([]);
+      } finally {
+        intercept.mockRestore();
+      }
+    } finally {
+      await page.close();
+    }
+  });
 
   test("reports fresh and cached evidence at capture, and shared captures invalidate ownership", async () => {
     const { page, tabId } = await fixture(
@@ -583,7 +977,10 @@ describe("browser ref contract", () => {
       );
       expect(overview.truncated).toBe(true);
       expect(overview.text).toContain("findElements");
-      expect(overview.text).not.toContain("Active Incident Appendix");
+      expect(
+        overview.byName("Active Incident Appendix - Appendix R-3"),
+      ).toBeTruthy();
+      expect(overview.text).not.toContain("Friday 08:45 UTC");
 
       const { snapshotId } = overview;
       const broad = observation(
@@ -599,7 +996,7 @@ describe("browser ref contract", () => {
       ).toBeUndefined();
       expect(
         broad.entries.find(({ role }) => role === "heading")?.next,
-      ).toContain("requested field label as text and omit scopeRef");
+      ).toContain('mode: "section"');
 
       const heading = observation(
         await browser.findElements(first, {
@@ -1000,6 +1397,34 @@ describe("browser ref contract", () => {
         { browser, session: first },
         { toolName, args, callId: "test" },
       );
+    expect(
+      definitions.find(({ name }) => name === "getTextContent")?.parameters,
+    ).toMatchObject({
+      type: "object",
+      properties: { mode: { enum: ["element", "section"] } },
+      additionalProperties: false,
+      required: ["tabId", "snapshotId", "ref"],
+    });
+    expect(
+      failure(
+        await execute("getTextContent", {
+          tabId: "tab-old",
+          snapshotId: "s-old",
+          ref: "e1",
+          mode: "document",
+        }),
+      ),
+    ).toBe("INVALID_ARGS");
+    expect(
+      failure(
+        await execute("click", {
+          tabId: "tab-old",
+          snapshotId: "s-old",
+          ref: "e1",
+          mode: "section",
+        }),
+      ),
+    ).toBe("INVALID_ARGS");
     const missingClick = await execute("click", { tabId: "tab-old" });
     expect(missingClick).toMatchObject({
       ok: false,

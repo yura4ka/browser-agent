@@ -5,7 +5,7 @@ import { observationArgsSchema } from "./schemas";
 export const getAriaSnapshotTool = createTool({
   name: "getAriaSnapshot",
   description:
-    "Capture fresh main-page controls and structure with tabId alone, including after UI changes. Add both snapshotId and scopeRef for a narrower view that may reuse cached data. Results label the generation fresh or cached; cached views cannot verify changes. Iframe content is not supported.",
+    "Capture a compact overview of main-page navigation, controls, and headings with tabId alone, including after UI changes. Use findElements to look up omitted entries in the capture. Add both snapshotId and scopeRef for a narrower view that may reuse cached data. Cached views cannot verify changes. Iframe content is not supported.",
   argsSchema: observationArgsSchema,
   execute: async (context, args) => {
     const result = await context.browser.getAriaSnapshot(

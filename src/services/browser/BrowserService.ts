@@ -4,9 +4,7 @@ import { Result } from "@/core/Result";
 import { ToolFailure, toolFailure } from "@/core/toolFailure";
 import {
   BrowserObservations,
-  elementSearchKey,
   observationHeading,
-  renderObservation,
   sourceHeading,
   staleRef,
 } from "./BrowserObservations";
@@ -15,9 +13,16 @@ import { BrowserRuntime } from "./BrowserRuntime";
 import {
   inspectElement,
   readElementState,
+  readSectionText,
   readVisibleText,
 } from "./elementProjection";
 import type { ObservationState, ReportBrowserEvidence } from "./evidence";
+import {
+  type Observation,
+  type ObservationNode,
+  sectionRange,
+} from "./observationIndex";
+import { elementSearchKey } from "./observationRendering";
 import { TabAccessStore } from "./TabAccessStore";
 import { TabRegistry } from "./TabRegistry";
 import type {
@@ -29,6 +34,7 @@ import type {
   ObservationTarget,
   PageScreenshotOptions,
   TabInfo,
+  TextReadTarget,
 } from "./types";
 
 export class BrowserService {
@@ -214,11 +220,11 @@ export class BrowserService {
       const latest = this.observations.latest(page, session.sessionId);
 
       const render = (
-        observation: Parameters<typeof renderObservation>[1],
+        observation: Observation,
         generation: "fresh" | "cached",
-        scope?: Parameters<typeof renderObservation>[3],
+        scope?: ObservationNode,
       ) => {
-        const result = renderObservation(
+        const result = this.observations.render(
           tab.id,
           observation,
           generation,
@@ -344,7 +350,7 @@ export class BrowserService {
 
   async getTextContent(
     session: BrowserSessionContext,
-    input: ElementTarget,
+    input: TextReadTarget,
     report?: ReportBrowserEvidence,
   ) {
     return this.readElement(
@@ -353,6 +359,7 @@ export class BrowserService {
       readVisibleText,
       "document-text",
       report,
+      input.mode,
     );
   }
 
@@ -583,13 +590,37 @@ export class BrowserService {
     ) => Promise<string | Awaited<ReturnType<typeof readVisibleText>>>,
     purpose: "control-state" | "screenshot" | "document-text",
     report?: ReportBrowserEvidence,
+    mode?: TextReadTarget["mode"],
   ) {
     return this.withElement(session, input, async (element, recheck, tab) => {
-      const result = await Result.fromPromise(read(element));
+      const observation = this.observations.latest(tab.page, session.sessionId);
+      const heading = observation?.issued.get(input.ref);
+      const section =
+        mode === "section" && observation && heading
+          ? sectionRange(observation, heading)
+          : undefined;
+      const sectionFailure = () =>
+        toolFailure(
+          "NOT_ACTIONABLE",
+          "section boundary could not be established for ref",
+          "Use a visible heading from a complete capture of its region, or find and read a narrower element.",
+        );
+      if (mode === "section" && !section) return sectionFailure();
+      const result = await Result.fromPromise(
+        section ? readSectionText(tab.page, element, section) : read(element),
+      );
       const current = recheck();
       if (!current.ok) return current;
 
       if (result.ok && result.value !== null) {
+        if (section) {
+          const attached = await Result.fromPromise(
+            element.evaluate((node) => node.isConnected),
+          );
+          const stillCurrent = recheck();
+          if (!stillCurrent.ok) return stillCurrent;
+          if (!attached.ok || !attached.value) return staleRef("ref");
+        }
         const origin = {
           tabId: tab.id,
           revision: this.observations.revision(tab.page),
@@ -597,18 +628,17 @@ export class BrowserService {
         };
         if (typeof result.value !== "string") {
           const { content, excerpt } = result.value;
-          const observation = this.observations.latest(
-            tab.page,
-            session.sessionId,
-          );
           report?.({
             ...origin,
             purpose: "document-text",
             source: excerpt && {
-              kind: "text",
+              kind: section ? "section" : "text",
               documentId: this.observations.documentId(tab.page),
               routeKey: Bun.hash(tab.page.url()),
-              heading: observation && sourceHeading(observation),
+              heading:
+                section && heading?.sourceFact?.kind === "paragraph"
+                  ? heading.sourceFact.text
+                  : observation && sourceHeading(observation),
               facts: [{ kind: "excerpt", text: excerpt.text }],
               truncated: excerpt.truncated,
             },
@@ -625,7 +655,10 @@ export class BrowserService {
       const connected = await Result.fromPromise(
         element.evaluate((node) => node.isConnected),
       );
+      const stillCurrent = recheck();
+      if (!stillCurrent.ok) return stillCurrent;
       if (!connected.ok || !connected.value) return staleRef("ref");
+      if (section) return sectionFailure();
 
       if (result.ok) {
         return toolFailure(

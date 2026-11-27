@@ -5,6 +5,8 @@ export type BrowserSessionContext = SessionContext;
 
 export type ElementTarget = { tabId: string; snapshotId: string; ref: string };
 
+export type TextReadTarget = ElementTarget & { mode?: "element" | "section" };
+
 export type ObservationTarget = {
   tabId: string;
   scopeRef?: string;

@@ -26,7 +26,7 @@ export function browserData(label: string, data: unknown): AssistantMessage {
 
 const sourceLimit = 1350;
 const totalLimit = 4096;
-const rank = { overview: 0, focused: 2, text: 4 };
+const rank = { overview: 0, focused: 2, text: 4, section: 4 };
 const historicalLabel =
   "Historical browser data — prior read, not current verification";
 

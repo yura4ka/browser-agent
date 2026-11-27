@@ -11,7 +11,7 @@ export type SourceFact =
   | { kind: "row"; cells: string[] };
 
 export type SourceRead = {
-  kind: "overview" | "focused" | "text";
+  kind: "overview" | "focused" | "text" | "section";
   // Internal main-frame document identity; never serialize this in a request.
   documentId: number;
   // Allows exact deduplication across reloads/revisits, not target validation.

@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 
-import type { ElementHandle } from "playwright";
+import type { ElementHandle, Page } from "playwright";
 import { ariaRoles } from "./ariaRoles";
 import type { SourceFact } from "./evidence";
 
@@ -17,6 +17,9 @@ type ElementProjection = {
   truncated?: boolean;
   retainable?: boolean;
   sourceFact?: SourceFact;
+  nearbyText?: string;
+  sharedNearbyText?: string;
+  sectionLimit?: "bytes" | "nodes or blocks" | "section boundary changed";
 };
 
 // This function runs inside the target's frame. Only return the requested
@@ -29,12 +32,16 @@ export function projectElement(
     expectedText,
     maskPassword,
     sourceRole,
+    nearby,
+    section,
   }: {
-    mode: "label" | "text" | "inspect";
+    mode: "label" | "text" | "inspect" | "section";
     roles?: readonly string[];
     expectedText?: string;
     maskPassword?: boolean;
     sourceRole?: string;
+    nearby?: boolean;
+    section?: { level: number; region?: Node; boundary?: Node };
   },
 ): ElementProjection | null {
   if (!(element instanceof Element) || !element.isConnected) return null;
@@ -52,6 +59,143 @@ export function projectElement(
   }
 
   if (closest(element, privateSelector)) return null;
+
+  function visible(node: Element) {
+    return node.checkVisibility({
+      checkOpacity: true,
+      checkVisibilityCSS: true,
+    });
+  }
+
+  if (mode === "section" && section) {
+    const { region, boundary, level } = section;
+    const root = region ?? element.ownerDocument.body;
+    const landmark =
+      "aside:not([role]), main:not([role]), nav:not([role]), search:not([role]), :is(header, footer):not([role], :is(article, aside, main, nav, section) *), :is(section, form):not([role]):is([aria-label], [aria-labelledby]), [role~='banner' i], [role~='complementary' i], [role~='contentinfo' i], [role~='form' i], [role~='main' i], [role~='navigation' i], [role~='region' i], [role~='search' i]";
+    const block =
+      "address, article, blockquote, caption, dd, div, dt, figcaption, h1, h2, h3, h4, h5, h6, li, p, pre, section, summary, td, th, [role~='heading' i], [role~='paragraph' i], [role~='listitem' i], [role~='cell' i]";
+    function headingLevel(node: Element) {
+      if (node.matches("[role~='heading' i]"))
+        return Number(node.getAttribute("aria-level") ?? 2);
+      return /^h[1-6]$/.test(node.localName) ? Number(node.localName[1]) : 0;
+    }
+    if (
+      !(root instanceof Element) ||
+      !root.isConnected ||
+      !root.contains(element) ||
+      !visible(element) ||
+      closest(element, historyExcluded) ||
+      headingLevel(element) !== level ||
+      (element.closest(landmark) ?? element.ownerDocument.body) !== root
+    )
+      return null;
+    if (
+      boundary &&
+      (!(boundary instanceof Element) ||
+        !boundary.isConnected ||
+        !root.contains(boundary) ||
+        !visible(boundary) ||
+        !headingLevel(boundary) ||
+        headingLevel(boundary) > level ||
+        !(
+          element.compareDocumentPosition(boundary) &
+          Node.DOCUMENT_POSITION_FOLLOWING
+        ) ||
+        (boundary.closest(landmark) ?? element.ownerDocument.body) !== root)
+    )
+      return null;
+
+    const parts: string[] = [];
+    const encoder = new TextEncoder();
+    let size = 0;
+    let visited = 0;
+    let text = "";
+    let currentBlock: Element | null = null;
+    let sectionLimit: ElementProjection["sectionLimit"];
+    let reachedBoundary = !boundary;
+    function commit() {
+      const line = text.trim().replace(/\s+/g, " ");
+      text = "";
+      if (!line) return true;
+      const bytes = encoder.encode(line).length + Number(parts.length > 0);
+      if (size + bytes > 2048) {
+        sectionLimit = "bytes";
+        return false;
+      }
+      if (parts.length >= 48) {
+        sectionLimit = "nodes or blocks";
+        return false;
+      }
+      size += bytes;
+      parts.push(line);
+      return true;
+    }
+
+    const walker = root.ownerDocument.createTreeWalker(
+      root,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (++visited > 2000) return NodeFilter.FILTER_ACCEPT;
+          if (element.contains(node)) return NodeFilter.FILTER_REJECT;
+          if (node instanceof Element) {
+            if (
+              node.matches(
+                `${privateSelector}, ${historyExcluded}, ${landmark}, iframe, svg`,
+              )
+            )
+              return NodeFilter.FILTER_REJECT;
+            return (headingLevel(node) > 0 || node.localName === "br") &&
+              visible(node)
+              ? NodeFilter.FILTER_ACCEPT
+              : NodeFilter.FILTER_SKIP;
+          }
+          return node.parentElement && visible(node.parentElement)
+            ? NodeFilter.FILTER_ACCEPT
+            : NodeFilter.FILTER_SKIP;
+        },
+      },
+    );
+    walker.currentNode = element;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (visited > 2000) {
+        sectionLimit = "nodes or blocks";
+        break;
+      }
+      if (node instanceof Element && node.localName !== "br") {
+        const nextLevel = headingLevel(node);
+        if (nextLevel <= level) {
+          if (!commit()) break;
+          reachedBoundary = node === boundary;
+          if (!reachedBoundary) sectionLimit = "section boundary changed";
+          break;
+        }
+        continue;
+      }
+      const data = node instanceof Element ? " " : (node.nodeValue ?? "");
+      if (!text && data.length <= 2048 && !data.trim()) continue;
+      const parent = node.parentElement;
+      const nearestBlock = parent?.closest(block) ?? null;
+      if (currentBlock !== nearestBlock) {
+        if (!commit()) break;
+        currentBlock = nearestBlock;
+      }
+      if (text.length + data.length > 2048) {
+        sectionLimit = "bytes";
+        break;
+      }
+      text += data;
+    }
+    if (!sectionLimit && !reachedBoundary)
+      sectionLimit = "section boundary changed";
+    if (!sectionLimit) commit();
+    return {
+      text: parts.join("\n"),
+      retainable: !!parts.length,
+      truncated: !!sectionLimit,
+      sectionLimit,
+    };
+  }
 
   if (mode === "inspect") {
     const tags =
@@ -238,7 +382,52 @@ export function projectElement(
       allowName,
       text: text.trim(),
       sourceFact: structuredFact(element),
+      ...(nearby ? nearbyLabel(element) : {}),
     };
+  }
+
+  function nearbyLabel(control: Element) {
+    const selector =
+      "input:not([type=hidden]), textarea, select, button, [role=textbox], [role=combobox], [role=checkbox], [role=radio], [role=button], [role=switch]";
+    const wrapper = control.parentElement;
+    if (
+      !wrapper ||
+      wrapper.childNodes.length > 12 ||
+      !control.matches(selector) ||
+      !visible(control)
+    )
+      return;
+    let label: Element | undefined;
+    let count = 0;
+    for (const child of Array.from(wrapper.childNodes)) {
+      if (
+        child.nodeType === Node.TEXT_NODE &&
+        ((child.nodeValue?.length ?? 0) > 120 || child.nodeValue?.trim())
+      )
+        return;
+      if (
+        !(child instanceof Element) ||
+        child.matches(privateSelector) ||
+        !visible(child)
+      )
+        continue;
+      if (child.matches(selector)) {
+        count++;
+        continue;
+      }
+      if (
+        label ||
+        !child.matches("span, label:not([for])") ||
+        closest(child, valueSelector) ||
+        child.querySelector(`${valueSelector}, ${selector}`)
+      )
+        return;
+      label = child;
+    }
+    if (!label || !count) return;
+    const { text, truncated } = visibleText(label, 80, 20);
+    if (!text || truncated) return;
+    return count === 1 ? { nearbyText: text } : { sharedNearbyText: text };
   }
 
   function structuredFact(element: Element): SourceFact | undefined {
@@ -299,10 +488,7 @@ export function projectElement(
               ? NodeFilter.FILTER_REJECT
               : NodeFilter.FILTER_SKIP;
           }
-          return node.parentElement?.checkVisibility({
-            checkOpacity: true,
-            checkVisibilityCSS: true,
-          })
+          return node.parentElement && visible(node.parentElement)
             ? NodeFilter.FILTER_ACCEPT
             : NodeFilter.FILTER_SKIP;
         },
@@ -383,6 +569,53 @@ export async function readVisibleText(handle: ElementHandle) {
     content: truncated ? text + notice : text,
     excerpt: value.retainable && text ? { text, truncated } : undefined,
   };
+}
+
+export async function readSectionText(
+  page: Page,
+  heading: ElementHandle,
+  {
+    level,
+    regionRef,
+    boundaryRef,
+  }: {
+    level: number;
+    regionRef?: string;
+    boundaryRef?: string;
+  },
+) {
+  let region: ElementHandle | undefined;
+  let boundary: ElementHandle | undefined;
+  try {
+    if (regionRef)
+      region = await page.getByRef(regionRef).elementHandle({ timeout: 400 });
+    if (boundaryRef)
+      boundary = await page
+        .getByRef(boundaryRef)
+        .elementHandle({ timeout: 400 });
+    const value = await heading.evaluate(projectElement, {
+      mode: "section",
+      section: { level, region, boundary },
+    } as const);
+    if (value?.text === undefined) return null;
+    const { sectionLimit } = value;
+    const notice = sectionLimit
+      ? `[Section truncated: ${sectionLimit}. Use findElements for a narrower field or read a lower heading.]`
+      : undefined;
+    let text = value.text;
+    while (notice && text && utf8Length(text) + 1 + utf8Length(notice) > 2048) {
+      text = text.slice(0, Math.max(0, text.lastIndexOf("\n")));
+    }
+    return {
+      content: notice ? [text, notice].filter(Boolean).join("\n") : text,
+      excerpt:
+        value.retainable && text
+          ? { text, truncated: !!sectionLimit }
+          : undefined,
+    };
+  } finally {
+    await Promise.allSettled([region?.dispose(), boundary?.dispose()]);
+  }
 }
 
 export function clipUtf8(text: string, limit: number): string {
