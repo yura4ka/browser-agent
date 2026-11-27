@@ -90,11 +90,6 @@ export class Agent {
         }
 
         const loopRecovery = recovery.handoff;
-        const withheldTools = new Set(
-          loopRecovery.flatMap(({ withheldTool }) =>
-            withheldTool ? [withheldTool] : [],
-          ),
-        );
         const input = {
           session: deps.session,
           newMessage: message,
@@ -105,7 +100,6 @@ export class Agent {
           checkpoint: checkpoint.snapshot(),
           verification: recovery.verificationSnapshots,
           loopRecovery,
-          withheldTools,
         };
         const projection = this.context.buildContext(input);
 
@@ -120,7 +114,6 @@ export class Agent {
           selected,
           deps,
           projection.value.messages,
-          withheldTools,
         );
 
         if (
@@ -139,7 +132,6 @@ export class Agent {
                 selected,
                 deps,
                 tighter.value.messages,
-                withheldTools,
               );
             }
           }
@@ -253,7 +245,6 @@ export class Agent {
     selected: SelectedModel,
     deps: AgentDeps,
     messages: CanonicalMessage[],
-    withheldTools: ReadonlySet<string>,
   ): AsyncGenerator<
     AgentEvent,
     Result<
@@ -267,9 +258,7 @@ export class Agent {
       {
         modelId: selected.model.id,
         messages,
-        tools: this.tools
-          .getTools()
-          .filter(({ name }) => !withheldTools.has(name)),
+        tools: this.tools.getTools(),
         sessionId: deps.session.id,
       },
       { config: deps.config, registrationKey: selected.registrationKey },

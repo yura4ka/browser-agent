@@ -177,7 +177,7 @@ export function selectObservation(
   const captureLimited = scope ? scope.partial : observation.partial;
   const outputNotice = `Output limit reached. ${search ? searchHint : overviewHint}`;
   const bothNotices = `${captureNotice} ${outputNotice}`;
-  const entries: { line: string; evidence: string; row: IndexedRow }[] = [];
+  const entries: { line: string; semantic: string; row: IndexedRow }[] = [];
   const shownRefs = new Set<string>();
   let outputLimited = false;
   let ambiguousNearby = false;
@@ -205,6 +205,7 @@ export function selectObservation(
         ...(Object.keys(state).length ? { state } : {}),
         ...(search ? context(row) : {}),
       };
+      const { ref: _ref, ...semantic } = data;
       const indent = "  ".repeat(depth ?? 0);
       const evidence = indent + JSON.stringify(data);
       const next = !search
@@ -220,7 +221,11 @@ export function selectObservation(
         outputLimited = true;
         break;
       }
-      entries.push({ line, evidence, row });
+      entries.push({
+        line,
+        semantic: JSON.stringify([row.order, semantic]),
+        row,
+      });
       if (entry.ref) shownRefs.add(entry.ref);
       if (entry.sharedNearbyText) ambiguousNearby = true;
       used += size;
@@ -287,7 +292,13 @@ export function selectObservation(
     facts: facts.slice(0, 24),
     truncated: truncated || facts.length > 24,
     signature: Bun.hash(
-      JSON.stringify([truncated, entries.map(({ evidence }) => evidence)]),
+      JSON.stringify([
+        truncated,
+        // Search ranking and generation-specific refs are not new evidence.
+        entries
+          .toSorted((a, b) => a.row.order - b.row.order)
+          .map(({ semantic }) => semantic),
+      ]),
     ),
     content: [
       JSON.stringify({

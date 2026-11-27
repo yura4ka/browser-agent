@@ -1,7 +1,11 @@
 export type ObservationState = {
   revision: number;
   snapshotId?: string;
+  document?: DocumentIdentity;
+  targetKey?: (ref: string) => bigint | undefined;
 };
+
+export type DocumentIdentity = { id: number; route: bigint };
 
 type EvidenceOrigin = ObservationState & { tabId: string };
 
@@ -30,6 +34,7 @@ export type BrowserEvidence =
       documentUrl: string;
       signature?: bigint;
       heading?: string;
+      links?: readonly string[];
     } & (
         | { purpose: "snapshot"; source?: SourceRead }
         | { purpose: "search"; queryKey: string }
@@ -45,6 +50,11 @@ export type BrowserEvidence =
   | (EvidenceOrigin & {
       purpose: "navigation";
       destination: string;
+      transition?: {
+        from: DocumentIdentity;
+        to: DocumentIdentity;
+        label?: string;
+      };
       link?: { sourceHeading: string; label: string };
     });
 

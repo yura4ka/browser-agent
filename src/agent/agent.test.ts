@@ -538,7 +538,19 @@ test.each([
   const { providers, requests } = await createProviderManager([
     step(search("1"), search("2"), search("3"), search("4")),
     step(search("5"), ...(recover ? [search("field", "Release code")] : [])),
-    [{ type: "message-complete", message: assistantMessage("HRN-042") }],
+    ...(recover
+      ? ([
+          [{ type: "message-complete", message: assistantMessage("HRN-042") }],
+        ] satisfies LLMStreamEvent[][])
+      : [
+          step(search("6")),
+          (request: ChatRequest) => {
+            expect(JSON.stringify(request.messages)).toContain(
+              "Previous alternatives did not make progress",
+            );
+            return step(search("7"));
+          },
+        ]),
   ]);
   let executions = 0;
   const tools = new ToolManager().addTool(
@@ -568,9 +580,9 @@ test.each([
 
   const error = "RETRY_LIMIT: repeated tool failure";
   expect(executions).toBe(recover ? 3 : 2);
-  expect(requests).toHaveLength(recover ? 3 : 2);
+  expect(requests).toHaveLength(recover ? 3 : 4);
   expect(JSON.stringify(requests[1]?.messages)).toContain(
-    "Get fresh evidence, change strategy, or ask the user.",
+    "correct the arguments using the tool schema and validation feedback",
   );
   if (recover) {
     expect(events.at(-1)).toEqual({ type: "done" });
@@ -580,13 +592,13 @@ test.each([
   expect(session.turns[0]).toMatchObject({ status: "failed", error });
   expect(session.turns[0]?.messages.at(-1)).toEqual({
     role: "tool",
-    toolCallId: "search-5",
+    toolCallId: "search-7",
     toolName,
     success: false,
     content: [
       {
         type: "text",
-        text: "NO_PROGRESS: repeated tool failure (Get fresh evidence, change strategy, or ask the user.)",
+        text: expect.stringContaining("NO_PROGRESS: repeated tool failure"),
       },
     ],
   });
@@ -595,7 +607,7 @@ test.each([
 test.each([
   true,
   false,
-])("gives selectOption one distinct correction attempt after identical invalid calls (recover: %s)", async (recover) => {
+])("uses validation feedback to correct repeated invalid calls (recover: %s)", async (recover) => {
   const session = createSession();
   const tabId = "tab-aaaaa";
   const toolName = "selectOption";
@@ -622,7 +634,11 @@ test.each([
         ? { tabId, snapshotId: "snapshot", ref: "e7", label: "South Yard" }
         : { tabId, snapshotId: "snapshot" },
     ),
-    [{ type: "message-complete", message: assistantMessage("Done") }],
+    ...(recover
+      ? ([
+          [{ type: "message-complete", message: assistantMessage("Done") }],
+        ] satisfies LLMStreamEvent[][])
+      : [step(4, { tabId }), step(5, { tabId })]),
   ]);
   let executions = 0;
   const tools = new ToolManager().addTool(
@@ -644,19 +660,19 @@ test.each([
     agent.runTurn({ session, config }, userMessage("Select South Yard")),
   );
   expect(JSON.stringify(requests[2]?.messages)).toContain(
-    "Make one corrected attempt",
+    "Provide exactly one of label, value, or index.",
   );
   expect(JSON.stringify(requests[2]?.messages)).toContain(
-    "<current snapshot ID>",
+    "Provide the required fields: snapshotId, ref.",
   );
-  expect(requests).toHaveLength(recover ? 4 : 3);
+  expect(requests).toHaveLength(recover ? 4 : 5);
   expect(executions).toBe(recover ? 1 : 0);
   if (recover) {
     expect(events.at(-1)).toEqual({ type: "done" });
   } else {
     expect(events.at(-1)).toEqual({
       type: "error",
-      error: "RETRY_LIMIT: selectOption needs a corrected call",
+      error: "RETRY_LIMIT: selectOption",
     });
   }
 });
@@ -692,18 +708,26 @@ test.each([
     readStep(2),
     readStep(3),
     (request) => {
-      expect(request.tools?.map(({ name }) => name)).not.toContain(
+      expect(request.tools?.map(({ name }) => name)).toContain(
         "getTextContent",
       );
       return recover ? freshView : readStep(4);
     },
-    (request) => {
-      expect(request.tools?.map(({ name }) => name)).not.toContain(
-        "getTextContent",
-      );
-      expect(JSON.stringify(request.messages)).toContain("Release code: TEST");
-      return [{ type: "message-complete", message: assistantMessage("TEST") }];
-    },
+    ...(recover
+      ? [
+          (request: ChatRequest): LLMStreamEvent[] => {
+            expect(request.tools?.map(({ name }) => name)).toContain(
+              "getTextContent",
+            );
+            expect(JSON.stringify(request.messages)).toContain(
+              "Release code: TEST",
+            );
+            return [
+              { type: "message-complete", message: assistantMessage("TEST") },
+            ];
+          },
+        ]
+      : [readStep(5), readStep(6)]),
   ]);
   const tools = new ToolManager()
     .addTool(
@@ -759,13 +783,166 @@ test.each([
     });
     expect(session.turns[0]?.status).toBe("failed");
   }
-  expect(requests).toHaveLength(recover ? 5 : 4);
+  expect(requests).toHaveLength(recover ? 5 : 6);
 });
 
 function value<T>(result: Result<T>): T {
   if (!result.ok) throw result.error;
   return result.value;
 }
+
+test.each([
+  false,
+  true,
+])("invoice revisits lead to the untried policy branch (new vendor facts: %s)", async (newFacts) => {
+  const visits: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      visits.push(path);
+      const body =
+        path === "/vendor"
+          ? `<a href="/invoice">Return to invoice</a>${
+              newFacts &&
+              visits.filter((visit) => visit === "/vendor").length === 2
+                ? "<p>Vendor approval exception: dual review</p>"
+                : ""
+            }`
+          : path === "/policy"
+            ? "<p>Policy requires manager approval.</p>"
+            : '<a href="/vendor">Vendor profile</a><a href="/policy?internal=private">Review policy</a>';
+      if (path === "/policy" || path === "/invoice" || path === "/vendor")
+        return new Response(`<main><h1>Account workspace</h1>${body}</main>`, {
+          headers: { "Content-Type": "text/html" },
+        });
+      return new Response(null, { status: 404 });
+    },
+  });
+  const { PLAYWRIGHT_CHROMIUM_EXECUTABLE } = process.env;
+  const runtime = new BrowserRuntime({
+    headless: true,
+    executablePath:
+      PLAYWRIGHT_CHROMIUM_EXECUTABLE || Bun.which("chromium") || undefined,
+  });
+  const browser = new BrowserService(runtime);
+  const session = createSession({ id: crypto.randomUUID() });
+  const invoiceUrl = new URL("/invoice", server.url).href;
+  const localConfig = {
+    ...config,
+    preferences: { ...config.preferences, allowedUrls: [invoiceUrl] },
+  };
+  try {
+    const tabId = value(
+      await browser.createTab(
+        { sessionId: session.id, config: localConfig },
+        invoiceUrl,
+      ),
+    );
+    const call = (
+      toolName: string,
+      callId: string,
+      args: unknown,
+    ): LLMStreamEvent[] => [
+      {
+        type: "message-complete",
+        message: assistantMessage("", [{ toolName, callId, args }]),
+      },
+    ];
+    const snapshot = (i: number) =>
+      call("getAriaSnapshot", `view-${i}`, { tabId });
+    const cycleWarning = "same navigation cycle returned without new facts";
+    const follow = (i: number, label: string) => (request: ChatRequest) => {
+      const messages = JSON.stringify(request.messages);
+      expect(messages.includes(cycleWarning)).toBe(i === 4 && !newFacts);
+      if (i === 4 && !newFacts) {
+        const branches = projectedBrowserData(
+          request,
+          "Navigation recovery — tried links and untried current link labels",
+        );
+        expect(branches.join("\n")).toContain(
+          '"tried":["Vendor profile"],"alternatives":["Review policy"]',
+        );
+        expect(branches.join("\n")).not.toContain("internal=private");
+      }
+      if (i === 4 && newFacts)
+        expect(messages).toContain("Vendor approval exception: dual review");
+      const view = request.messages.find(
+        (message) =>
+          message.role === "tool" && message.toolCallId === `view-${i}`,
+      );
+      const part = view?.role === "tool" ? view.content[0] : undefined;
+      if (part?.type !== "text")
+        throw new Error("Missing current invoice replay snapshot");
+      const [header, ...entries] = part.text
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const entry = entries.find(
+        (item) => item.role === "link" && item.name === label,
+      );
+      return call("click", `link-${i}`, {
+        tabId,
+        snapshotId: header.snapshotId,
+        ref: entry.ref,
+      });
+    };
+    const { providers } = await createProviderManager([
+      snapshot(0),
+      follow(0, "Vendor profile"),
+      snapshot(1),
+      follow(1, "Return to invoice"),
+      snapshot(2),
+      follow(2, "Vendor profile"),
+      snapshot(3),
+      follow(3, "Return to invoice"),
+      (request) => {
+        expect(JSON.stringify(request.messages).includes(cycleWarning)).toBe(
+          !newFacts,
+        );
+        return snapshot(4);
+      },
+      follow(4, "Review policy"),
+      snapshot(5),
+      (request) => {
+        expect(JSON.stringify(request.messages)).toContain(
+          "Policy requires manager approval.",
+        );
+        expect(JSON.stringify(request.messages)).not.toContain(cycleWarning);
+        return [
+          {
+            type: "message-complete",
+            message: assistantMessage("Manager approval is required."),
+          },
+        ];
+      },
+    ]);
+    const events = await collectEvents(
+      new Agent(
+        providers,
+        createBrowserToolManager(),
+        new ContextManager(),
+        browser,
+      ).runTurn(
+        { session, config: localConfig },
+        userMessage("Check the invoice approval policy."),
+      ),
+    );
+    expect(events.at(-1)).toEqual({ type: "done" });
+    expect(visits).toEqual([
+      "/invoice",
+      "/vendor",
+      "/invoice",
+      "/vendor",
+      "/invoice",
+      "/policy",
+    ]);
+  } finally {
+    const context = await runtime.ensureContext();
+    if (context.ok) await context.value.browser()?.close();
+    server.stop(true);
+  }
+}, 15_000);
 
 test("search recovery leaves a wrong branch, remembers the visit, and reaches the active packet through links", async () => {
   const pages: Record<string, string> = {
@@ -916,6 +1093,9 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
                 args: { tabId, text: " PROJECT   HERON " },
               });
         },
+        ...(repeatDuringRecovery
+          ? [search("blocked-again"), search("blocked-after-exhaustion")]
+          : []),
         step("getAriaSnapshot", "workspace-return-view", { tabId }),
         (request) => {
           expect(request.tools?.map(({ name }) => name)).toContain(
@@ -963,7 +1143,7 @@ test("search recovery leaves a wrong branch, remembers the visit, and reaches th
         expect(turn.error).toContain("NO_PROGRESS_LIMIT: findElements");
         expect(turn.status).toBe("failed");
         expect(visits).toEqual(["/", "/workspace", "/digest"]);
-        expect(requests).toHaveLength(8);
+        expect(requests).toHaveLength(10);
         continue;
       }
       expect(events.at(-1)).toEqual({ type: "done" });
@@ -1116,6 +1296,12 @@ test.each([
             : []),
         );
       },
+      ...(!completes
+        ? [
+            calls(search("blocked-repeat", "Appendix")),
+            calls(search("blocked-exhausted", "Appendix")),
+          ]
+        : []),
       (request) =>
         calls(
           ...fields.map((_, index) => {
@@ -1165,11 +1351,11 @@ test.each([
         (message) =>
           message.role === "tool" && message.toolCallId === "too-broad",
       ),
-    ).toMatchObject({ success: false });
+    ).toMatchObject({ success: true });
     if (!completes) {
       expect(turn.status).toBe("failed");
       expect(turn.error).toContain("NO_PROGRESS_LIMIT");
-      expect(requests).toHaveLength(5);
+      expect(requests).toHaveLength(7);
       return;
     }
     expect(turn.error).toBeUndefined();

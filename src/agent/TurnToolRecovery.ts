@@ -1,756 +1,540 @@
 import { browserDebug } from "@/core/browserDebug";
 import type { ToolCall } from "@/core/messages";
 import { ToolFailure } from "@/core/toolFailure";
-import { elementSearchKey } from "@/services/browser/BrowserObservations";
-import {
-  isRecoverySnapshot,
-  type ObservationState,
-} from "@/services/browser/evidence";
-import { newTabTool } from "@/tools/tools/browser/newTabTool";
-import {
-  findElementsArgsSchema,
-  observationArgsSchema,
-  selectOptionArgsSchema,
-} from "@/tools/tools/browser/schemas";
-import { selectOptionExample } from "@/tools/tools/browser/selectOptionTool";
+import type { ObservationState } from "@/services/browser/evidence";
 import type { ToolResult } from "@/tools/types";
-import { isBrowserMutation } from "./browserCalls";
+import {
+  classifyBrowserCall,
+  type RecoveryCall,
+  recoveryDiagnostic,
+} from "./browserCalls";
+import { NavigationRecovery } from "./NavigationRecovery";
+import { type RecoverySignal, recoverySignal } from "./recoverySignals";
 import { TurnLoopRecovery } from "./TurnLoopRecovery";
+import { TurnVerification, verificationWarning } from "./TurnVerification";
 
-type Verification = {
-  blockedAt?: string;
-  refreshed?: string;
-  reason?:
-    | "awaiting-model-iteration"
-    | "snapshot-not-in-model-context"
-    | "snapshot-no-longer-current";
-};
-
-type ReadProgress = {
-  output: bigint;
-  count: number;
-  queries?: Set<string>;
-};
-
-type ScrollProgress = {
-  attempts: number;
-  snapshot?: string;
+type DocumentProgress = {
+  reads: Map<string, { output?: bigint; count: number }>;
+  candidates: Map<bigint, Set<string>>;
+  misses: Set<string>;
+  facts: Set<bigint>;
+  text: Set<bigint>;
+  controls: Map<string, bigint>;
+  scrolls: number;
   viewport?: bigint;
+  overview?: bigint;
 };
 
-function searchRefinement(
-  originalKey: string,
-  candidate: unknown,
-): string | undefined {
-  const after = findElementsArgsSchema.safeParse(candidate);
-  if (!after.success) return;
-  const key = elementSearchKey(after.data);
-  const [scope, role, text] = JSON.parse(originalKey);
-  const [nextScope, nextRole, nextText] = JSON.parse(key);
-  if ((scope && !nextScope) || (role && !nextRole) || (text && !nextText))
-    return;
-  if (nextText && nextText !== text) {
-    // A specific replacement label can be useful, but shortening the old
-    // phrase alone just broadens the search.
-    if (!text?.includes(nextText)) return key;
-    return;
-  }
-  if ((!scope && nextScope) || (!role && nextRole)) return key;
-}
-
-function observationReadKey(observation: {
-  purpose: "search" | "snapshot";
-  documentUrl: string;
-  signature?: bigint;
-}): string {
-  return JSON.stringify([
-    observation.purpose,
-    observation.documentUrl,
-    observation.signature?.toString(),
-  ]);
-}
-
-function searchCall(call: ToolCall) {
-  if (call.toolName !== "findElements") return;
-  const search = findElementsArgsSchema.safeParse(
-    fingerprint(call.args).parsed,
-  );
-  if (!search.success) return;
-  const queryKey = elementSearchKey(search.data);
-  return { queryKey, batchKey: JSON.stringify([search.data.tabId, queryKey]) };
-}
+const readHint =
+  "Try a different or broader query, or read a returned candidate (use section mode for a heading). Use the current whole-page snapshot to follow a known authorized link. If it is missing or stale, take a fresh getAriaSnapshot.";
 
 export class TurnToolRecovery {
-  private readonly loops = new TurnLoopRecovery(
-    (tabId, snapshotId) => this.getEvidence(tabId)?.snapshotId === snapshotId,
-  );
+  private readonly loops = new TurnLoopRecovery();
+  private readonly navigation = new NavigationRecovery();
+  private readonly verification: TurnVerification;
+  private readonly documents = new Map<string, DocumentProgress>();
   private readonly failures = new Map<
     string,
-    {
-      evidence: string;
-      count: number;
-      kind: ToolFailure["kind"];
-    }
+    { context: string; count: number }
   >();
-  private readonly verify = new Map<string, Verification>();
-  private readonly reads = new Map<string, Map<string, ReadProgress>>();
-  private readonly scrolls = new Map<string, ScrollProgress>();
-  private readonly openedTabs = new Map<string, { tabId: string }[]>();
-  private readonly observed = new Map<string, Set<string>>();
-  private readonly searchesInBatch = new Set<string>();
-
-  private readonly resumed: Set<string>;
+  private readonly opened = new Map<string, string[]>();
+  private readonly queriesInBatch = new Set<string>();
+  private readonly guardedSearchBatches = new Set<string>();
+  private readonly refreshProbes = new Set<string>();
+  private readonly advancedTabs = new Set<string>();
+  private readonly blockedTabs = new Set<string | undefined>();
+  private included: ReadonlyMap<string, string> = new Map();
 
   constructor(
-    private readonly getEvidence: (
-      tabId: string,
-    ) => ObservationState | undefined,
+    private readonly lookup: (tabId: string) => ObservationState | undefined,
     resumedTabs: Iterable<string> = [],
   ) {
-    this.resumed = new Set(resumedTabs);
-    for (const tabId of this.resumed) this.verify.set(tabId, {});
+    this.verification = new TurnVerification(lookup, resumedTabs);
   }
 
-  get verificationSnapshots(): ReadonlyMap<string, string | undefined> {
-    return new Map(
-      [...this.verify].map(([tabId, pending]) => [tabId, pending.refreshed]),
-    );
+  get verificationSnapshots() {
+    return this.verification.snapshots;
   }
 
   get handoff() {
-    return this.loops.handoff;
-  }
-
-  finishIteration(): ToolFailure | undefined {
-    return this.loops.finish();
+    return this.loops.handoff.map((episode) => {
+      if (!episode.tabId || !episode.key.startsWith("cycle:")) return episode;
+      const state = this.lookup(episode.tabId);
+      const branches = this.navigation.branches(
+        episode.tabId,
+        state?.document?.route,
+        state?.snapshotId,
+      );
+      return { ...episode, branches };
+    });
   }
 
   startIteration(included: ReadonlyMap<string, string>): void {
-    this.searchesInBatch.clear();
-    this.loops.start(included);
-    for (const [tabId, pending] of this.verify) {
-      if (!pending.refreshed) continue;
-      const includedSnapshotId = included.get(tabId);
-      if (includedSnapshotId !== pending.refreshed) {
-        pending.reason = "snapshot-not-in-model-context";
-        browserDebug("verification.snapshot-omitted", {
-          tabId,
-          snapshotId: pending.refreshed,
-        });
-        continue;
-      }
-      const current = this.getEvidence(tabId);
-      if (current?.snapshotId !== pending.refreshed) {
-        pending.reason = "snapshot-no-longer-current";
-        browserDebug("verification.snapshot-invalidated", {
-          tabId,
-          snapshotId: pending.refreshed,
-          currentRevision: current?.revision,
-          currentSnapshotId: current?.snapshotId,
-        });
-        continue;
-      }
-      this.verify.delete(tabId);
-      this.resumed.delete(tabId);
-      this.loops.resolve(`verify:${tabId}`);
-      browserDebug("verification.cleared", {
-        tabId,
-        snapshotId: pending.refreshed,
-        revision: current.revision,
-      });
-    }
+    this.included = included;
+    this.queriesInBatch.clear();
+    this.guardedSearchBatches.clear();
+    this.refreshProbes.clear();
+    this.advancedTabs.clear();
+    this.blockedTabs.clear();
+    this.loops.start();
+    for (const tabId of this.verification.start(included))
+      this.loops.clear(`verify:${tabId}`);
+  }
+
+  finishIteration(): ToolFailure | undefined {
+    const verification = this.verification.snapshots;
+    return this.loops.finish(
+      ({ scope, tabId }) =>
+        !!tabId &&
+        ((scope.kind === "verification" && !!verification.get(tabId)) ||
+          (scope.kind === "retry" &&
+            this.lookup(tabId)?.snapshotId !== this.included.get(tabId) &&
+            !!this.lookup(tabId)?.snapshotId)),
+      ({ tabId }) =>
+        !!tabId &&
+        !this.blockedTabs.has(tabId) &&
+        this.advancedTabs.size > 0 &&
+        !this.advancedTabs.has(tabId),
+    );
   }
 
   async execute(
     call: ToolCall,
     run: () => Promise<ToolResult>,
   ): Promise<ToolResult> {
-    const blocked = this.loops.block(call);
-    if (blocked) return { ok: false, error: blocked };
-    const search = searchCall(call);
-    if (search) this.searchesInBatch.add(search.batchKey);
-    const result = await this.executeGuarded(call, run);
-    this.loops.observe(call, result, this.recordNovelEvidence(call, result));
-    return result;
-  }
-
-  private async executeGuarded(
-    call: ToolCall,
-    run: () => Promise<ToolResult>,
-  ): Promise<ToolResult> {
-    const elementRead =
-      call.toolName === "getTextContent" || call.toolName === "inspectElement";
-    const { hash, tabId, ref, parsed } = fingerprint(call.args);
-    const key = `${call.toolName}:${hash}`;
-
-    const mutation = isBrowserMutation(call.toolName);
-    const resumed =
-      (mutation || call.toolName === "newTab") && this.resumed.size;
-    const pending = tabId && mutation ? this.verify.get(tabId) : undefined;
-    if (resumed || pending) {
-      for (const blockedTabId of resumed
-        ? this.resumed
-        : tabId
-          ? [tabId]
-          : []) {
-        const blocked = this.verify.get(blockedTabId);
-        browserDebug("verification.blocked", {
-          tabId: blockedTabId,
-          action: call.toolName,
-          snapshotId: blocked?.refreshed,
-          reason: blocked?.reason ?? "no-fresh-snapshot",
-        });
-      }
-      const warning = new ToolFailure(
-        "VERIFY_REQUIRED",
-        "previous tab action",
-        "Take an unscoped getAriaSnapshot of the affected tab and verify the expected result before acting again. If it is unavailable, ask the user before retrying.",
-      );
-      for (const affectedTab of resumed ? this.resumed : tabId ? [tabId] : []) {
+    const intent = classifyBrowserCall(call, this.lookup);
+    const { tabId, query, wholeSnapshot } = intent;
+    const affected = this.verification.blocked(intent);
+    if (affected.length) {
+      for (const tabId of affected) {
+        this.blockedTabs.add(tabId);
         this.loops.stall({
-          key: `verify:${affectedTab}`,
-          tabId: affectedTab,
-          warning,
-          limit: "RETRY_LIMIT",
-          blocks: (candidate) =>
-            this.verify.has(affectedTab) &&
-            ((this.resumed.has(affectedTab) &&
-              (isBrowserMutation(candidate.toolName) ||
-                candidate.toolName === "newTab")) ||
-              (isBrowserMutation(candidate.toolName) &&
-                fingerprint(candidate.args).tabId === affectedTab)),
-          accepts: () => false,
-          canRefresh: true,
+          key: `verify:${tabId}`,
+          tabId,
+          warning: verificationWarning,
+          scope: { kind: "verification" },
         });
       }
-      return { ok: false, error: warning };
+      return this.block(intent, verificationWarning, "verification");
     }
 
-    const newTabArgs =
-      call.toolName === "newTab"
-        ? newTabTool.argsSchema.safeParse(parsed).data
-        : undefined;
-    const entryUrl = newTabArgs ? new URL(newTabArgs.url).href : undefined;
-    const opened = entryUrl ? this.openedTabs.get(entryUrl) : undefined;
-    if (opened && !newTabArgs?.separateCopy) {
-      const existing = opened.findLast(({ tabId }) => this.getEvidence(tabId));
-      if (existing) {
-        const warning = new ToolFailure(
-          "NO_PROGRESS",
-          `no tab opened; ${existing.tabId} was already opened for this URL`,
-          `Resume on the existing tab with getAriaSnapshot(${JSON.stringify({ tabId: existing.tabId })}).`,
-        );
-        return {
-          ok: false,
-          error: this.loops.stall({
-            key: `open:${entryUrl}`,
-            tabId: existing.tabId,
-            warning,
-            limit: "NO_PROGRESS_LIMIT",
-            blocks: (candidate) => {
-              if (candidate.toolName !== "newTab") return false;
-              const args = newTabTool.argsSchema.safeParse(
-                fingerprint(candidate.args).parsed,
-              ).data;
-              return (
-                !!args &&
-                !args.separateCopy &&
-                new URL(args.url).href === entryUrl &&
-                !!this.getEvidence(existing.tabId)
-              );
-            },
-            accepts: (candidate, result) =>
-              result.ok &&
-              (this.isNavigation(candidate, result, existing.tabId) ||
-                (!!result.evidence &&
-                  isRecoverySnapshot(result.evidence) &&
-                  result.evidence.tabId === existing.tabId)),
-          }),
-        };
-      }
-    }
-
-    if (tabId && call.toolName === "scroll") {
-      const progress = this.scrolls.get(tabId) ?? { attempts: 0 };
-      this.scrolls.set(tabId, progress);
-      if (++progress.attempts >= 3) {
-        const warning = new ToolFailure(
-          "NO_PROGRESS",
-          "repeated scroll without new page evidence",
-          "Use findElements with a section title or field label. If retrieving content that loads on scroll, check for a changed snapshot or viewport first. Otherwise report the blocker.",
-        );
-        return {
-          ok: false,
-          error: this.loops.stall({
-            key: `scroll:${tabId}`,
-            tabId,
-            warning,
-            limit: "NO_PROGRESS_LIMIT",
-            blocks: (candidate) =>
-              ["scroll", "scrollIntoView"].includes(candidate.toolName) &&
-              fingerprint(candidate.args).tabId === tabId,
-            accepts: (candidate, result, novel) =>
-              this.isNavigation(candidate, result, tabId) ||
-              (result.ok &&
-                novel &&
-                fingerprint(candidate.args).tabId === tabId),
-          }),
-        };
-      }
-    }
-
-    const previous = this.failures.get(key);
-
-    const unchanged =
-      previous &&
-      previous.evidence ===
-        evidenceKey(tabId ? this.getEvidence(tabId) : undefined);
-
-    if (unchanged && previous.count >= 2) {
-      const warning = new ToolFailure(
-        "NO_PROGRESS",
-        "repeated tool failure",
-        "Get fresh evidence, change strategy, or ask the user.",
-      );
-      return {
-        ok: false,
-        error: this.loops.stall({
-          key: `retry:${key}`,
-          tabId,
-          warning,
-          limit: "RETRY_LIMIT",
-          blocks: (candidate) =>
-            candidate.toolName === call.toolName &&
-            fingerprint(candidate.args).hash === hash,
-          probe: (_candidate, snapshotIncluded) =>
-            snapshotIncluded &&
-            tabId &&
-            previous.evidence !== evidenceKey(this.getEvidence(tabId))
-              ? key
-              : undefined,
-          accepts: (candidate, result, novel) => {
-            if (!result.ok) return false;
-            const target = fingerprint(candidate.args).tabId;
-            if (
-              tabId &&
-              target !== tabId &&
-              result.evidence?.purpose !== "navigation"
-            )
-              return false;
-            return (
-              novel ||
-              this.isNavigation(candidate, result, tabId) ||
-              (!result.evidence &&
-                (isBrowserMutation(candidate.toolName) ||
-                  candidate.toolName === call.toolName))
-            );
-          },
-          canRefresh: true,
-        }),
-      };
-    }
-
-    const result = await run();
-
-    if (
-      call.toolName === "selectOption" &&
-      !result.ok &&
-      result.error instanceof ToolFailure &&
-      result.error.kind === "INVALID_ARGS" &&
-      previous?.kind === "INVALID_ARGS"
-    ) {
-      const warning = new ToolFailure(
-        "INVALID_ARGS",
-        "selectOption needs a corrected call",
-        `The incomplete call did not select anything. Make one corrected attempt: copy tabId and snapshotId from the current ARIA snapshot and use the select control's ref, not an option ref. Supply exactly one of label, value, or index. Example (replace placeholders): ${selectOptionExample}. Do not resend the incomplete call or guess a ref.`,
-      );
-      return {
-        ok: false,
-        error: this.loops.stall({
-          key: "selectOption:correction",
-          tabId,
-          warning,
-          limit: "RETRY_LIMIT",
-          blocks: (candidate) => candidate.toolName === "selectOption",
-          probe: (candidate) => {
-            const args = selectOptionArgsSchema.safeParse(
-              fingerprint(candidate.args).parsed,
-            );
-            if (args.success && (!tabId || args.data.tabId === tabId))
-              return "correction";
-          },
-          accepts: (candidate, corrected, novel) =>
-            this.isNavigation(candidate, corrected, tabId) ||
-            (corrected.ok &&
-              (candidate.toolName === "selectOption" ||
-                (novel &&
-                  corrected.evidence?.purpose === "search" &&
-                  fingerprint(candidate.args).tabId === tabId))),
-          canRefresh: true,
-        }),
-      };
-    }
-
-    if (result.ok) {
-      this.failures.delete(key);
-      if (entryUrl && result.evidence?.purpose === "navigation") {
-        const tabs = opened ?? [];
-        tabs.push({ tabId: result.evidence.tabId });
-        this.openedTabs.set(entryUrl, tabs);
-      }
-      if (tabId && mutation) {
-        this.reads.delete(tabId);
-        if (call.toolName !== "scroll" && call.toolName !== "scrollIntoView") {
-          this.observed.delete(tabId);
-          this.scrolls.delete(tabId);
-        }
-      }
-      if (elementRead && tabId && ref !== undefined) {
-        const noProgress = this.recordElementRead(call, tabId, ref, result);
-        if (noProgress) return noProgress;
-      }
-
-      const pending =
-        tabId && call.toolName === "getAriaSnapshot"
-          ? this.verify.get(tabId)
-          : undefined;
-
-      const observation = result.evidence;
-      if (observation && isRecoverySnapshot(observation)) {
-        if (observation.signature !== undefined)
-          this.recordScrollEvidence(
-            observation.tabId,
-            "snapshot",
-            JSON.stringify([
-              observation.documentUrl,
-              observation.signature.toString(),
-            ]),
-          );
-      } else if (
-        observation?.purpose === "screenshot" &&
-        observation.viewportSignature !== undefined
-      ) {
-        this.recordScrollEvidence(
-          observation.tabId,
-          "viewport",
-          observation.viewportSignature,
-        );
-      }
-
-      if (pending && result.evidence && isRecoverySnapshot(result.evidence)) {
-        const { tabId: observedTab, snapshotId } = result.evidence;
-        if (observedTab === tabId && snapshotId !== pending.blockedAt) {
-          pending.refreshed = snapshotId;
-          pending.reason = "awaiting-model-iteration";
-          browserDebug("verification.snapshot-ready", {
-            tabId,
-            snapshotId,
-            revision: result.evidence.revision,
-          });
-          return result;
-        }
-      }
-
-      if (
-        (observation?.purpose === "search" ||
-          observation?.purpose === "snapshot") &&
-        observation.signature !== undefined
-      ) {
-        const key = observationReadKey(observation);
-        const noProgress = this.recordRead(
-          observation.tabId,
-          key,
-          observation.signature,
-          `${call.toolName} keeps returning the same page evidence`,
-          observation.purpose === "search"
-            ? "Do not repeat this query. Search for a specific field label, add a role, or scope to a relevant container. If the page is the wrong source, follow a relevant authorized link or report the blocker."
-            : "Do not repeat the read. Use the current refs to follow a relevant authorized, reversible link, change strategy, or report the blocker.",
-          2,
-          observation.purpose === "search" ? observation.queryKey : undefined,
-        );
-        if (noProgress) {
-          const warning = this.stallRead(
-            call,
-            observation.tabId,
-            noProgress,
-            key,
-          );
-          // A fresh observation can invalidate prior refs even when its contents
-          // are unchanged. Keep the current refs available alongside the warning.
-          return {
-            ...result,
-            value: [
-              ...result.value,
-              {
-                type: "text",
-                content: `${warning.message} (${warning.hint})`,
-              },
-            ],
-          };
-        }
-      }
-    } else if (result.error instanceof ToolFailure) {
-      const miss = result.evidence;
-      if (result.error.kind === "NO_MATCH" && miss?.purpose === "search-miss") {
-        const key = JSON.stringify([
-          "search-miss",
-          miss.snapshotId,
-          miss.queryKey,
-        ]);
-        const noProgress = this.recordRead(
-          miss.tabId,
-          key,
-          0n,
-          "findElements keeps missing on the same observation",
-          "Do not repeat this query. Try a different field label, role, or scope, follow a relevant authorized link, or report the blocker.",
-          2,
-          miss.queryKey,
-        );
-        return noProgress
-          ? {
-              ...result,
-              error: this.stallRead(call, miss.tabId, noProgress, key),
-            }
-          : result;
-      }
-
-      const evidence = tabId ? this.getEvidence(tabId) : undefined;
-      const state = evidenceKey(evidence);
-      const count = unchanged ? previous.count + 1 : 1;
-
-      this.failures.set(key, {
-        evidence: state,
-        count: result.error.kind === "ACCESS_DENIED" ? 2 : count,
-        kind: result.error.kind,
-      });
-
-      if (tabId && mutation && result.error.kind === "ACTION_UNCERTAIN") {
-        this.reads.delete(tabId);
-        this.verify.set(tabId, { blockedAt: evidence?.snapshotId });
-        browserDebug("verification.required", {
-          tabId,
-          action: call.toolName,
-          revision: evidence?.revision,
-          snapshotId: evidence?.snapshotId,
-        });
-      }
-    }
-
-    return result;
-  }
-
-  private recordScrollEvidence<K extends "snapshot" | "viewport">(
-    tabId: string,
-    source: K,
-    signature: NonNullable<ScrollProgress[K]>,
-  ) {
-    const progress = this.scrolls.get(tabId) ?? { attempts: 0 };
-    if (progress[source] !== undefined && progress[source] !== signature)
-      progress.attempts = 0;
-    progress[source] = signature;
-    this.scrolls.set(tabId, progress);
-  }
-
-  private isNavigation(
-    call: ToolCall,
-    result: ToolResult,
-    tabId?: string,
-  ): boolean {
-    if (!["navigate", "click"].includes(call.toolName)) return false;
-    if (tabId && fingerprint(call.args).tabId !== tabId) return false;
-    return (
-      result.ok ||
-      (result.error instanceof ToolFailure &&
-        result.error.kind === "ACTION_UNCERTAIN")
-    );
-  }
-
-  private recordNovelEvidence(call: ToolCall, result: ToolResult): boolean {
-    if (!result.ok) return false;
-    const { evidence } = result;
-    const { tabId, ref } = fingerprint(call.args);
-    if (!tabId) return false;
-    let key: string;
-    if (
-      (evidence?.purpose === "search" || evidence?.purpose === "snapshot") &&
-      evidence.signature !== undefined
-    ) {
-      key = observationReadKey(evidence);
-    } else if (
-      evidence?.purpose === "screenshot" &&
-      evidence.viewportSignature !== undefined
-    ) {
-      key = `viewport:${evidence.viewportSignature}`;
-    } else if (
-      ref &&
-      ["getTextContent", "inspectElement"].includes(call.toolName)
-    ) {
-      key = `${call.toolName}:${ref}:${Bun.hash(JSON.stringify(result.value))}`;
-    } else {
-      return false;
-    }
-    const seen = this.observed.get(tabId) ?? new Set<string>();
-    this.observed.set(tabId, seen);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  }
-
-  private stallRead(
-    call: ToolCall,
-    tabId: string,
-    warning: ToolFailure,
-    readKey?: string,
-  ): ToolFailure {
-    const { toolName } = call;
-    const { ref } = fingerprint(call.args);
-    const searchKey = searchCall(call)?.queryKey;
-    const stalledQueries = readKey
-      ? this.reads.get(tabId)?.get(readKey)?.queries
+    const document = tabId
+      ? this.progress(tabId, intent.document?.route)
       : undefined;
-    const targetsTab = (candidate: ToolCall) =>
-      fingerprint(candidate.args).tabId === tabId;
-    return this.loops.stall({
-      key: `read:${tabId}:${toolName}`,
-      tabId,
-      warning: new ToolFailure(
-        "NO_PROGRESS",
-        warning.message.replace(/^NO_PROGRESS: /, ""),
-        `${warning.hint} Use the current whole-page snapshot to follow a known authorized link. If the snapshot is missing or stale, take a fresh getAriaSnapshot.`,
-      ),
-      limit: "NO_PROGRESS_LIMIT",
-      blocks: (candidate) =>
-        candidate.toolName === toolName &&
-        (toolName === "getTextContent" || targetsTab(candidate)),
-      allowsQueuedCall: searchKey
-        ? (candidate) => {
-            const search = searchCall(candidate);
-            return (
-              !!search &&
-              !this.searchesInBatch.has(search.batchKey) &&
-              !stalledQueries?.has(search.queryKey)
-            );
-          }
-        : undefined,
-      probe: (candidate, snapshotIncluded) => {
-        const target = fingerprint(candidate.args);
-        if (searchKey) {
-          const refinement = searchRefinement(searchKey, target.parsed);
-          if (refinement && !stalledQueries?.has(refinement)) return refinement;
-          return;
-        }
-        if (toolName === "inspectElement" && target.ref !== ref)
-          return target.ref;
-        if (toolName !== "getAriaSnapshot") return;
-        const observation = observationArgsSchema.safeParse(target.parsed).data;
-        if (observation?.scopeRef) return observation.scopeRef;
-        if (observation && !snapshotIncluded) return "refresh";
-      },
-      accepts: (candidate, result, novel) => {
-        if (this.isNavigation(candidate, result, tabId)) return true;
-        if (!result.ok || !novel || !targetsTab(candidate)) return false;
-        if (toolName === "findElements") {
-          return (
-            candidate.toolName === "findElements" &&
-            result.evidence?.purpose === "search"
-          );
-        }
-        if (result.evidence?.purpose === "snapshot")
-          return !result.evidence.wholePage || toolName === "getAriaSnapshot";
-        return ["findElements", "getTextContent", "inspectElement"].includes(
-          candidate.toolName,
-        );
-      },
-      canRefresh: true,
-      withheldTool: toolName === "getTextContent" ? toolName : undefined,
-      followUpProbes: toolName === "findElements",
+    const context = this.context(intent, document);
+    const batchKey = query && `${tabId}:${intent.document?.route}:${query}`;
+    const refresh = wholeSnapshot && this.verification.requiresSnapshot(tabId);
+    if (!refresh) {
+      const blocked = this.guard(intent, document, context, batchKey);
+      if (blocked) return blocked;
+    }
+    if (batchKey) this.queriesInBatch.add(batchKey);
+    if (document && intent.scroll) document.scrolls++;
+
+    const accepted = this.verification.acceptedFor(intent);
+    browserDebug("recovery.dispatch", {
+      ...recoveryDiagnostic(intent),
+      reason: refresh ? "verification-read" : "allowed",
     });
+    const result = await run();
+    const target =
+      result.evidence && "tabId" in result.evidence
+        ? result.evidence.tabId
+        : tabId;
+    const signal = recoverySignal(
+      intent,
+      result,
+      target ? this.lookup(target) : undefined,
+    );
+    if (result.ok) {
+      this.verification.consume(accepted);
+      this.verification.observe(intent, result.evidence);
+      this.failures.delete(intent.key);
+      if (intent.entry && signal.kind === "navigation" && target) {
+        const opened = this.opened.get(intent.entry) ?? [];
+        opened.push(target);
+        this.opened.set(intent.entry, opened);
+      }
+    } else if (
+      tabId &&
+      intent.mutation &&
+      signal.failure?.kind === "ACTION_UNCERTAIN"
+    ) {
+      this.verification.consume(accepted);
+      this.verification.uncertain(tabId);
+    }
+    if (!result.ok && signal.failure && signal.kind !== "search-miss") {
+      const previous = this.failures.get(intent.key);
+      const currentContext = this.context(intent, document);
+      const count = previous?.context === context ? previous.count + 1 : 1;
+      this.failures.set(intent.key, {
+        context: currentContext,
+        count: signal.failure.kind === "ACCESS_DENIED" ? 2 : count,
+      });
+      if (signal.failure.kind === "INVALID_ARGS" && count >= 2) {
+        this.retry(intent, currentContext, signal.failure);
+      }
+    }
+    return this.record(intent, signal, result, refresh);
   }
 
-  private recordElementRead(
-    call: ToolCall,
-    tabId: string,
-    ref: string,
-    result: Extract<ToolResult, { ok: true }>,
-  ): ToolResult | undefined {
-    const { toolName } = call;
-    // A snapshot refresh can change the ID without changing the element ref.
-    const noProgress = this.recordRead(
+  private guard(
+    call: RecoveryCall,
+    document: DocumentProgress | undefined,
+    context: string,
+    batchKey?: string,
+  ) {
+    const { tabId, entry, query, readKey, name } = call;
+    const route = call.document?.route;
+    const existing =
+      entry &&
+      !call.separateCopy &&
+      this.opened.get(entry)?.findLast((id) => this.lookup(id));
+    if (entry && existing) {
+      return this.block(
+        call,
+        this.loops.stall({
+          key: `open:${entry}`,
+          tabId: existing,
+          warning: new ToolFailure(
+            "NO_PROGRESS",
+            `no tab opened; ${existing} was already opened for this URL`,
+            `Resume on the existing tab with getAriaSnapshot(${JSON.stringify({ tabId: existing })}).`,
+          ),
+          scope: { kind: "open", entry },
+        }),
+        "duplicate-tab",
+      );
+    }
+    if (tabId && call.scroll && document && document.scrolls >= 2) {
+      return this.block(
+        call,
+        this.loops.stall({
+          key: `scroll:${tabId}:${route}`,
+          tabId,
+          warning: new ToolFailure(
+            "NO_PROGRESS",
+            "repeated scroll without new page evidence",
+            "Use findElements or read a relevant section. If content loads on scroll, check for a changed snapshot or viewport first.",
+          ),
+          scope: { kind: "scroll", route },
+        }),
+        "scroll",
+      );
+    }
+    const searchScope = `${tabId}:${route}`;
+    if (
+      batchKey &&
+      this.guardedSearchBatches.has(searchScope) &&
+      this.queriesInBatch.has(batchKey)
+    ) {
+      return this.block(
+        call,
+        new ToolFailure(
+          "NO_PROGRESS",
+          "duplicate queued search",
+          "Use the existing result or try a different query or candidate.",
+        ),
+        "search-batch-repeat",
+      );
+    }
+    for (const { tabId: affected, scope, warning } of this.loops.current) {
+      if (tabId !== affected) continue;
+      if (
+        scope.kind === "read" &&
+        scope.tool === name &&
+        sameRoute(scope.route, route)
+      ) {
+        if (query) this.guardedSearchBatches.add(searchScope);
+        if (readKey && scope.keys.has(readKey)) {
+          const scrollStalled = [...this.loops.current].some(
+            (episode) =>
+              episode.scope.kind === "scroll" &&
+              episode.tabId === tabId &&
+              episode.shown,
+          );
+          if (
+            call.wholeSnapshot &&
+            tabId &&
+            (!call.snapshotId || scrollStalled) &&
+            !this.refreshProbes.has(tabId)
+          ) {
+            this.refreshProbes.add(tabId);
+            continue;
+          }
+          return this.block(call, warning, "read-repeat");
+        }
+        if (query && batchKey) {
+          const prefix = `${tabId}:${route}:`;
+          const dispatched = [...this.queriesInBatch].filter((key) =>
+            key.startsWith(prefix),
+          );
+          // Give queued alternatives room without letting an arbitrarily large batch spend retries.
+          if (dispatched.length >= 4)
+            return this.block(call, warning, "search-batch-limit");
+        }
+      }
+      if (scope.kind === "retry" && scope.callKey === call.key) {
+        const shown =
+          tabId &&
+          this.included.get(tabId) === call.snapshotId &&
+          call.snapshotId;
+        if (!shown || scope.context === context) {
+          return this.block(call, warning, "unchanged-retry");
+        }
+      }
+    }
+    const failure = this.failures.get(call.key);
+    if (failure?.context === context && failure.count >= 2) {
+      return this.block(call, this.retry(call, context), "repeat-failure");
+    }
+  }
+
+  private record(
+    call: RecoveryCall,
+    signal: RecoverySignal,
+    result: ToolResult,
+    verificationRead: boolean,
+  ): ToolResult {
+    const { tabId, route, kind, readKey, live } = signal;
+    if (!tabId) {
+      if (result.ok) this.loops.clear(`retry:${call.key}`);
+      return result;
+    }
+    const document = this.progress(tabId, route);
+    const transition = signal.transition;
+    const navigated =
+      !!transition && transition.from.route !== transition.to.route;
+    let sourceProgress = false;
+    if (live) {
+      for (const fact of signal.facts) {
+        if (document.facts.has(fact)) continue;
+        document.facts.add(fact);
+        sourceProgress = true;
+      }
+    }
+    const novelText =
+      signal.text !== undefined && !document.text.has(signal.text);
+    if (signal.text !== undefined) document.text.add(signal.text);
+    const control =
+      signal.output !== undefined &&
+      live &&
+      (kind === "control-state" || signal.readback);
+    const controlKey = `${call.name}:${call.target ?? call.key}`;
+    const oldControl = document.controls.get(controlKey);
+    const changedControl =
+      control &&
+      oldControl !== signal.output &&
+      (oldControl !== undefined || signal.readback);
+    if (control && signal.output !== undefined)
+      document.controls.set(controlKey, signal.output);
+    if (changedControl) document.reads.clear();
+    const overview = live ? signal.whole?.signature : undefined;
+    const changedOverview =
+      overview !== undefined &&
+      document.overview !== undefined &&
+      overview !== document.overview;
+    const changedView =
+      changedOverview ||
+      (signal.viewport !== undefined &&
+        document.viewport !== undefined &&
+        signal.viewport !== document.viewport);
+    if (changedOverview) {
+      document.misses.clear();
+      document.candidates.clear();
+      document.reads.clear();
+    }
+    if (overview !== undefined) document.overview = overview;
+    if (signal.viewport !== undefined) document.viewport = signal.viewport;
+    if (changedView || changedControl || navigated) {
+      document.scrolls = 0;
+      if (call.tabId)
+        this.progress(call.tabId, call.document?.route).scrolls = 0;
+    }
+    const cycle = this.navigation.observe(
       tabId,
-      `${toolName}:${ref}`,
-      Bun.hash(JSON.stringify(result.value)),
-      `${toolName} keeps returning the same result for the same element`,
-      toolName === "getTextContent"
-        ? "Use the current snapshot to follow a relevant link or leave the wrong page. Reading the same element again will not reveal the destination."
-        : "Use the existing result and take a different authorized step, or report the blocker.",
-      3,
+      signal,
+      sourceProgress || changedControl,
     );
-    if (noProgress)
-      return { ok: false, error: this.stallRead(call, tabId, noProgress) };
+    if (cycle === "recurrent") {
+      this.loops.stall({
+        key: `cycle:${tabId}`,
+        tabId,
+        warning: new ToolFailure(
+          "NO_PROGRESS",
+          "the same navigation cycle returned without new facts or changed controls",
+          "Check the current whole-page snapshot for an untried link. Use the known branches below if available; do not guess a destination.",
+        ),
+        scope: { kind: "cycle" },
+      });
+    }
+    if (cycle === "escaped" || sourceProgress || changedControl)
+      this.loops.clear(`cycle:${tabId}`);
+
+    const novelCandidate =
+      live &&
+      kind === "search" &&
+      signal.output !== undefined &&
+      !document.candidates.has(signal.output);
+    const advanced =
+      navigated ||
+      sourceProgress ||
+      novelText ||
+      novelCandidate ||
+      changedView ||
+      changedControl;
+    if (advanced) {
+      this.advancedTabs.add(tabId);
+      browserDebug("recovery.progress", {
+        ...recoveryDiagnostic(call),
+        navigation: navigated,
+        sourceProgress,
+        novelText,
+        novelCandidate,
+        changedView,
+        changedControl,
+      });
+    }
+    for (const { key, tabId: affected, scope } of this.loops.current) {
+      if (affected !== tabId) continue;
+      if (
+        (scope.kind === "open" && ((signal.whole && live) || navigated)) ||
+        (scope.kind === "scroll" && advanced) ||
+        (scope.kind === "retry" &&
+          (navigated ||
+            (result.ok && call.name === scope.tool && !signal.whole))) ||
+        (scope.kind === "read" &&
+          (navigated ||
+            (sameRoute(scope.route, route) &&
+              (novelText ||
+                novelCandidate ||
+                changedControl ||
+                changedOverview ||
+                (scope.tool !== "findElements" &&
+                  (sourceProgress || changedView))))))
+      ) {
+        this.loops.clear(key);
+        if (scope.kind === "scroll")
+          this.progress(tabId, scope.route).scrolls = 0;
+        if (scope.kind === "retry") this.failures.delete(scope.callKey);
+      }
+    }
+    if (
+      !readKey ||
+      verificationRead ||
+      (signal.output === undefined && kind !== "search-miss")
+    )
+      return result;
+    return this.recordRead(call, signal, document, readKey, result);
   }
 
   private recordRead(
-    tabId: string,
+    call: RecoveryCall,
+    signal: RecoverySignal,
+    document: DocumentProgress,
     key: string,
-    output: bigint,
-    target: string,
-    nextStep: string,
-    warnAfter = 3,
-    queryKey?: string,
-  ): ToolFailure | undefined {
-    const reads = this.reads.get(tabId) ?? new Map<string, ReadProgress>();
-    this.reads.set(tabId, reads);
-    const previous = reads.get(key);
-    if (previous?.output !== output) {
-      reads.set(key, {
-        output,
-        count: 1,
-        queries: queryKey ? new Set([queryKey]) : undefined,
-      });
-      return;
+    result: ToolResult,
+  ): ToolResult {
+    const { kind, output, tabId, route } = signal;
+    let converged: Set<string> | undefined;
+    if (kind === "search" && output !== undefined) {
+      converged = document.candidates.get(output) ?? new Set();
+      document.candidates.set(output, converged);
     }
-
-    if (queryKey) previous.queries?.add(queryKey);
-    if (++previous.count < warnAfter) return;
-    return new ToolFailure("NO_PROGRESS", target, nextStep);
-  }
-}
-
-function evidenceKey(evidence: ObservationState | undefined): string {
-  return evidence ? `${evidence.revision}/${evidence.snapshotId ?? ""}` : "";
-}
-
-function fingerprint(args: unknown) {
-  let parsed = args;
-  try {
-    if (typeof args === "string") parsed = JSON.parse(args);
-  } catch {
-    return { hash: Bun.hash(String(args)) };
-  }
-  try {
-    const tabId =
-      parsed &&
-      typeof parsed === "object" &&
-      "tabId" in parsed &&
-      typeof parsed.tabId === "string"
-        ? parsed.tabId
-        : undefined;
-    const ref =
-      parsed &&
-      typeof parsed === "object" &&
-      "ref" in parsed &&
-      typeof parsed.ref === "string"
-        ? parsed.ref
-        : undefined;
-    const canonical = JSON.stringify(parsed, (_, value: unknown) =>
-      value !== null && typeof value === "object" && !Array.isArray(value)
-        ? Object.fromEntries(
-            Object.entries(value).sort(([a], [b]) => a.localeCompare(b)),
+    if (kind === "search-miss") converged = document.misses;
+    const differentQuery = converged?.size && !converged.has(key);
+    converged?.add(key);
+    const previous = document.reads.get(key);
+    const count =
+      previous && previous.output === output ? previous.count + 1 : 1;
+    document.reads.set(key, { output, count });
+    const search = kind === "search" || kind === "search-miss";
+    const threshold = search || kind === "snapshot" ? 2 : 3;
+    if (count < threshold && (converged?.size ?? 0) < 4) {
+      return differentQuery && result.ok
+        ? addHint(
+            result,
+            "This different query returned the same candidates. Read a relevant candidate or try a broader query or different source.",
           )
-        : value,
-    );
-    return { hash: Bun.hash(canonical ?? ""), tabId, ref, parsed };
-  } catch {
-    return { hash: Bun.hash("") };
+        : result;
+    }
+    if (search)
+      this.guardedSearchBatches.add(`${tabId}:${call.document?.route}`);
+    const warning = this.loops.stall({
+      key: `read:${tabId}:${route}:${call.name}`,
+      tabId,
+      warning: new ToolFailure(
+        "NO_PROGRESS",
+        `${call.name} keeps returning the same page evidence`,
+        readHint,
+      ),
+      scope: {
+        kind: "read",
+        route,
+        tool: call.name,
+        keys: new Set([key, ...(converged ?? [])]),
+      },
+    });
+    return result.ok && (search || kind === "snapshot")
+      ? addHint(result, `${warning.message}. ${warning.hint}`)
+      : { ok: false, error: warning, evidence: result.evidence };
   }
+
+  private retry(call: RecoveryCall, context: string, correction?: ToolFailure) {
+    return this.loops.stall({
+      key: `retry:${call.key}`,
+      tabId: call.tabId,
+      warning:
+        correction ??
+        new ToolFailure(
+          "NO_PROGRESS",
+          "repeated tool failure",
+          "Get fresh evidence, correct the arguments using the tool schema and validation feedback, or change strategy.",
+        ),
+      scope: { kind: "retry", callKey: call.key, context, tool: call.name },
+    });
+  }
+
+  private context(call: RecoveryCall, document?: DocumentProgress) {
+    return `${call.document?.route ?? ""}/${document?.overview ?? ""}`;
+  }
+
+  private progress(tabId: string, route?: bigint): DocumentProgress {
+    const key = `${tabId}:${route ?? ""}`;
+    const existing = this.documents.get(key);
+    if (existing) return existing;
+    const document: DocumentProgress = {
+      reads: new Map(),
+      candidates: new Map(),
+      misses: new Set(),
+      facts: new Set(),
+      text: new Set(),
+      controls: new Map(),
+      scrolls: 0,
+    };
+    this.documents.set(key, document);
+    return document;
+  }
+
+  private block(
+    call: RecoveryCall,
+    warning: ToolFailure,
+    reason: string,
+  ): ToolResult {
+    this.blockedTabs.add(call.tabId);
+    browserDebug("recovery.blocked", { ...recoveryDiagnostic(call), reason });
+    return { ok: false, error: warning };
+  }
+}
+
+function sameRoute(a?: bigint, b?: bigint): boolean {
+  // An absent route is useful only for non-browser callers and legacy mocks.
+  return a === undefined || b === undefined || a === b;
+}
+
+function addHint(
+  result: Extract<ToolResult, { ok: true }>,
+  content: string,
+): ToolResult {
+  return { ...result, value: [...result.value, { type: "text", content }] };
 }

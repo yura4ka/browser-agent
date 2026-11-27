@@ -11,14 +11,30 @@ function code(result: ToolResult) {
     : undefined;
 }
 
+function exhaust(recovery: TurnToolRecovery) {
+  expect(recovery.finishIteration()).toBeUndefined();
+  recovery.startIteration(new Map());
+  expect(recovery.finishIteration()).toBeUndefined();
+  expect(recovery.handoff.some(({ phase }) => phase === "exhausted")).toBe(
+    true,
+  );
+  recovery.startIteration(new Map());
+  return recovery.finishIteration()?.kind;
+}
+
 test.each([
   false,
   true,
 ])("recovers from a scroll batch only with changed evidence (changed: %s)", async (changed) => {
   const tabId = "tab-test";
   let revision = 0;
+  const route = Bun.hash("https://example.test/brief");
   let wheels = 0;
-  const recovery = new TurnToolRecovery(() => ({ revision }));
+  const recovery = new TurnToolRecovery(() => ({
+    revision,
+    document: { id: 1, route },
+    snapshotId: revision ? `snapshot-${revision}` : undefined,
+  }));
   const scroll = (y: number) =>
     recovery.execute(
       { toolName: "scroll", callId: "wheel", args: { tabId, y } },
@@ -59,9 +75,8 @@ test.each([
   recovery.startIteration(new Map());
   expect(code(await scroll(100))).toBe("NO_PROGRESS");
   await snapshot(changed ? 2n : 1n);
-  expect(recovery.finishIteration()?.kind).toBe(
-    changed ? undefined : "NO_PROGRESS_LIMIT",
-  );
+  if (changed) expect(recovery.finishIteration()).toBeUndefined();
+  else expect(exhaust(recovery)).toBe("NO_PROGRESS_LIMIT");
   expect(wheels).toBe(2);
   if (changed) {
     recovery.startIteration(new Map());
@@ -166,9 +181,8 @@ test.each([
       }),
     );
   }
-  expect(recovery.finishIteration()?.kind).toBe(
-    resumed ? undefined : "NO_PROGRESS_LIMIT",
-  );
+  if (resumed) expect(recovery.finishIteration()).toBeUndefined();
+  else expect(exhaust(recovery)).toBe("NO_PROGRESS_LIMIT");
   expect(opens).toBe(1);
 });
 
@@ -229,7 +243,7 @@ test("permits one identical retry on unchanged evidence and treats JSON key orde
   expect(code(await execute(args))).toBe("NO_PROGRESS");
   recovery.startIteration(new Map());
   expect(code(await execute(args))).toBe("NO_PROGRESS");
-  expect(recovery.finishIteration()?.kind).toBe("RETRY_LIMIT");
+  expect(exhaust(recovery)).toBe("RETRY_LIMIT");
   expect(attempts).toBe(2);
 });
 
@@ -238,7 +252,12 @@ test("an unchanged failed call waits until fresh evidence is shown to the model"
   let revision = 1;
   let snapshotId = "old";
   let attempts = 0;
-  const recovery = new TurnToolRecovery(() => ({ revision, snapshotId }));
+  const route = Bun.hash("https://example.test/");
+  const recovery = new TurnToolRecovery(() => ({
+    revision,
+    snapshotId,
+    document: { id: 1, route },
+  }));
   const find = () =>
     recovery.execute(
       {
@@ -272,6 +291,7 @@ test("an unchanged failed call waits until fresh evidence is shown to the model"
           generation: "fresh",
           wholePage: true,
           documentUrl: "https://example.test/",
+          signature: 27n,
           tabId,
           snapshotId,
           revision: ++revision,
@@ -322,7 +342,7 @@ test("counts search misses by resolved observation and query, not raw snapshot a
   expect(code(await miss(" HERON|LINK "))).toBe("NO_PROGRESS");
   recovery.startIteration(new Map());
   expect(code(await miss("heron owner"))).toBe("NO_MATCH");
-  expect(recovery.finishIteration()?.kind).toBe("NO_PROGRESS_LIMIT");
+  expect(exhaust(recovery)).toBe("NO_PROGRESS_LIMIT");
 });
 
 test.each([
@@ -367,21 +387,23 @@ test.each([
     ok: true,
     value: [
       { content: "evidence 1" },
-      { content: expect.stringContaining("NO_PROGRESS") },
+      { content: expect.stringContaining("different query returned the same") },
     ],
   });
+  expect(recovery.handoff).toHaveLength(0);
+  expect((await search("timeline", 1n)).ok).toBe(true);
   expect(code(await search(" TIMELINE ", 1n))).toBe("NO_PROGRESS");
   expect((await search("Severity", novel ? 2n : 1n)).ok).toBe(true);
   expect(code(await search(" SEVERITY ", 2n, true))).toBe("NO_PROGRESS");
-  expect(executed).toEqual(["timeline", "Timestamp", "Severity"]);
+  expect(executed).toEqual(["timeline", "Timestamp", "timeline", "Severity"]);
   expect(recovery.finishIteration()).toBeUndefined();
   expect(recovery.handoff).toHaveLength(novel ? 0 : 1);
 
   recovery.startIteration(new Map([[tabId, snapshotId]]));
   if (!novel) {
-    expect((await search("started", 1n)).ok).toBe(true);
-    expect(code(await search("corrective action", 3n))).toBe("NO_PROGRESS");
-    expect(recovery.finishIteration()?.kind).toBe("NO_PROGRESS_LIMIT");
+    expect((await search("time", 1n)).ok).toBe(true);
+    expect(code(await search(" TIME ", 1n))).toBe("NO_PROGRESS");
+    expect(exhaust(recovery)).toBe("NO_PROGRESS_LIMIT");
   }
 });
 
@@ -469,7 +491,7 @@ test("verification blocks queued repeats and stops if the model does not refresh
   expect(recovery.finishIteration()).toBeUndefined();
   recovery.startIteration(new Map());
   expect(code(await click())).toBe("VERIFY_REQUIRED");
-  expect(recovery.finishIteration()?.kind).toBe("RETRY_LIMIT");
+  expect(exhaust(recovery)).toBe("RETRY_LIMIT");
   expect(attempts).toBe(1);
 });
 
@@ -489,7 +511,7 @@ test("a failed observation cannot bypass the retry limit by invalidating its own
   expect(code(await execute())).toBe("NO_PROGRESS");
   recovery.startIteration(new Map());
   expect(code(await execute())).toBe("NO_PROGRESS");
-  expect(recovery.finishIteration()?.kind).toBe("RETRY_LIMIT");
+  expect(exhaust(recovery)).toBe("RETRY_LIMIT");
   expect(revision).toBe(2);
 });
 
@@ -503,6 +525,65 @@ function readElement(
     async () => Result.Ok([{ type: "text", content }]),
   );
 }
+
+test("a novel section read clears a search stall", async () => {
+  const tabId = "tab";
+  const snapshotId = "current";
+  const revision = 1;
+  const recovery = new TurnToolRecovery(() => ({ revision, snapshotId }));
+  const search = () =>
+    recovery.execute(
+      {
+        toolName: "findElements",
+        callId: "search",
+        args: { tabId, text: "checkpoint" },
+      },
+      async () => ({
+        ...Result.Ok([{ type: "text", content: "Final checkpoint (e1)" }]),
+        evidence: {
+          purpose: "search",
+          tabId,
+          revision,
+          snapshotId,
+          generation: "cached",
+          wholePage: true,
+          documentUrl: "https://example.test/timeline",
+          signature: 1n,
+          queryKey: elementSearchKey({ tabId, text: "checkpoint" }),
+        },
+      }),
+    );
+  await search();
+  await search();
+  expect(recovery.handoff).toHaveLength(1);
+  recovery.startIteration(new Map([[tabId, snapshotId]]));
+  const content = "Mitigation started at 14:05.";
+  const result = await recovery.execute(
+    {
+      toolName: "getTextContent",
+      callId: "section",
+      args: { tabId, snapshotId, ref: "e1", mode: "section" },
+    },
+    async () => ({
+      ...Result.Ok([{ type: "text", content }]),
+      evidence: {
+        purpose: "document-text",
+        tabId,
+        revision,
+        snapshotId,
+        source: {
+          kind: "section",
+          documentId: 1,
+          facts: [{ kind: "excerpt", text: content }],
+          truncated: false,
+        },
+      },
+    }),
+  );
+  expect(result.ok).toBe(true);
+  expect(recovery.finishIteration()).toBeUndefined();
+  expect(recovery.handoff).toHaveLength(0);
+});
 
 test("warns on repeated successful reads across snapshot generations before stopping", async () => {
   let revision = 1;
@@ -522,10 +603,10 @@ test("warns on repeated successful reads across snapshot generations before stop
   revision++;
   recovery.startIteration(new Map([["tab", snapshotId]]));
   expect(code(await read())).toBe("NO_PROGRESS");
-  expect(recovery.finishIteration()?.kind).toBe("NO_PROGRESS_LIMIT");
+  expect(exhaust(recovery)).toBe("NO_PROGRESS_LIMIT");
 });
 
-test("different targets and new output are allowed, and mutations reset the affected tab", async () => {
+test("different targets and new output are allowed, and a changed control resets the affected tab", async () => {
   const recovery = new TurnToolRecovery(() => ({ revision: 1 }));
   const args = { tabId: "tab", snapshotId: "snapshot", ref: "e1" };
 
@@ -543,8 +624,12 @@ test("different targets and new output are allowed, and mutations reset the affe
 
   recovery.startIteration(new Map());
   await recovery.execute(
-    { toolName: "click", callId: "click", args },
-    async () => Result.Ok([]),
+    {
+      toolName: "setChecked",
+      callId: "checked",
+      args: { ...args, checked: true },
+    },
+    async () => Result.Ok([{ type: "text", content: "Checked: true" }]),
   );
   expect(recovery.finishIteration()).toBeUndefined();
   recovery.startIteration(new Map());
@@ -557,33 +642,44 @@ test.each([
 ] as const)("%s warns and stops on unchanged page evidence across generations", async (toolName, purpose) => {
   const tabId = "tab";
   let revision = 0;
-  const recovery = new TurnToolRecovery(() => ({ revision }));
-  const read = async (args: object = {}, signature = 1n) => {
-    const snapshotId = `snapshot-${++revision}`;
+  const document = { id: 1, route: Bun.hash("https://example.test/") };
+  let snapshotId = "snapshot-0";
+  const recovery = new TurnToolRecovery(() => ({
+    revision,
+    snapshotId,
+    document,
+  }));
+  const read = async () => {
     return recovery.execute(
-      { toolName, callId: "read", args: { tabId, ...args } },
-      async () => ({
-        ...Result.Ok([{ type: "text", content: snapshotId }] as const),
-        evidence: {
-          ...(purpose === "search"
-            ? { purpose, queryKey: "fixture" }
-            : { purpose }),
-          tabId,
-          revision,
-          snapshotId,
-          generation: revision % 2 ? "fresh" : "cached",
-          wholePage: !("scopeRef" in args),
-          documentUrl: "https://example.test/",
-          signature,
-        },
-      }),
+      {
+        toolName,
+        callId: "read",
+        args:
+          toolName === "findElements" ? { tabId, text: "Heron" } : { tabId },
+      },
+      async () => {
+        snapshotId = `snapshot-${++revision}`;
+        return {
+          ...Result.Ok([{ type: "text", content: snapshotId }] as const),
+          evidence: {
+            ...(purpose === "search"
+              ? { purpose, queryKey: "fixture" }
+              : { purpose }),
+            tabId,
+            revision,
+            snapshotId,
+            generation: revision % 2 ? "fresh" : "cached",
+            wholePage: true,
+            documentUrl: "https://example.test/",
+            signature: 1n,
+          },
+        };
+      },
     );
   };
 
-  expect((await read({ text: "Project Heron" })).ok).toBe(true);
-  expect(
-    await read({ text: "Heron", snapshotId: "snapshot-1", scopeRef: "e2" }),
-  ).toMatchObject({
+  expect((await read()).ok).toBe(true);
+  expect(await read()).toMatchObject({
     ok: true,
     value: [
       { content: "snapshot-2" },
@@ -591,10 +687,165 @@ test.each([
     ],
     evidence: { snapshotId: "snapshot-2" },
   });
-  const repeat = { text: "Heron", snapshotId: "snapshot-2", scopeRef: "e2" };
-  expect(code(await read(repeat))).toBe("NO_PROGRESS");
-  expect(revision).toBe(3);
+  expect(code(await read())).toBe("NO_PROGRESS");
+  expect(revision).toBe(2);
   recovery.startIteration(new Map([[tabId, "snapshot-2"]]));
-  expect(code(await read(repeat))).toBe("NO_PROGRESS");
-  expect(recovery.finishIteration()?.kind).toBe("NO_PROGRESS_LIMIT");
+  expect(code(await read())).toBe("NO_PROGRESS");
+  expect(exhaust(recovery)).toBe("NO_PROGRESS_LIMIT");
+});
+
+test("a longer navigation cycle requires confirmed transitions, not click acknowledgments", async () => {
+  const tabId = "tab";
+  let document = { id: 0, route: 1n };
+  const recovery = new TurnToolRecovery(() => ({
+    revision: document.id,
+    document,
+  }));
+  const click = (route?: bigint) =>
+    recovery.execute(
+      { toolName: "click", callId: "click", args: { tabId } },
+      async () => {
+        if (route === undefined) return Result.Ok([]);
+        const from = document;
+        document = { id: from.id + 1, route };
+        return {
+          ...Result.Ok([]),
+          evidence: {
+            purpose: "navigation",
+            destination: "not used by recovery",
+            tabId,
+            revision: document.id,
+            transition: { from, to: document, label: "Next branch" },
+          },
+        };
+      },
+    );
+  for (const route of [2n, 3n, 1n, 2n, 3n]) await click(route);
+  await click();
+  expect(recovery.handoff).toHaveLength(0);
+  await click(1n);
+  expect(recovery.handoff).toMatchObject([{ key: "cycle:tab" }]);
+  await click();
+  expect(recovery.handoff).toHaveLength(1);
+  await click(4n);
+  expect(recovery.handoff).toHaveLength(0);
+});
+
+test("a navigation retry waits for changed evidence delivered to the model", async () => {
+  const tabId = "tab";
+  const document = { id: 1, route: 10n };
+  let revision = 0;
+  let snapshotId = "start";
+  let attempts = 0;
+  const recovery = new TurnToolRecovery(() => ({
+    revision,
+    snapshotId,
+    document,
+  }));
+  const navigate = () =>
+    recovery.execute(
+      {
+        toolName: "navigate",
+        callId: "navigate",
+        args: { tabId, url: "https://example.test/next" },
+      },
+      async () => {
+        if (++attempts < 3)
+          return toolFailure("BROWSER_ERROR", "navigation", "Check the page.");
+        return {
+          ...Result.Ok([]),
+          evidence: {
+            purpose: "navigation",
+            tabId,
+            revision,
+            destination: "unused",
+            transition: { from: document, to: { id: 2, route: 20n } },
+          },
+        };
+      },
+    );
+  const observe = (signature: bigint) =>
+    recovery.execute(
+      { toolName: "getAriaSnapshot", callId: "observe", args: { tabId } },
+      async () => {
+        snapshotId = `snapshot-${++revision}`;
+        return {
+          ...Result.Ok([]),
+          evidence: {
+            purpose: "snapshot",
+            tabId,
+            snapshotId,
+            revision,
+            document,
+            generation: "fresh",
+            wholePage: true,
+            documentUrl: "https://example.test/",
+            signature,
+          },
+        };
+      },
+    );
+  await observe(1n);
+  await navigate();
+  await navigate();
+  expect(code(await navigate())).toBe("NO_PROGRESS");
+  // Snapshot IDs alone don't change retry eligibility.
+  await observe(1n);
+  recovery.startIteration(new Map([[tabId, snapshotId]]));
+  expect(code(await navigate())).toBe("NO_PROGRESS");
+  // The prior snapshot stall allows one explicit probe after its evidence is invalidated.
+  snapshotId = "";
+  await observe(2n);
+  expect(code(await navigate())).toBe("NO_PROGRESS");
+  recovery.startIteration(new Map([[tabId, snapshotId]]));
+  expect((await navigate()).ok).toBe(true);
+  expect(recovery.handoff).toHaveLength(0);
+  expect(attempts).toBe(3);
+});
+
+test("ready verification on one resumed tab does not release another tab or block its safe reads", async () => {
+  const states = new Map(
+    ["a", "b"].map((tab) => [tab, { revision: 1, snapshotId: "old" }]),
+  );
+  const recovery = new TurnToolRecovery((tab) => states.get(tab), ["a", "b"]);
+  const click = (tabId: string) =>
+    recovery.execute(
+      { toolName: "click", callId: "click", args: { tabId } },
+      async () => Result.Ok([]),
+    );
+  const refresh = (tabId: string, snapshotId: string) =>
+    recovery.execute(
+      { toolName: "getAriaSnapshot", callId: "refresh", args: { tabId } },
+      async () => {
+        const state = { revision: 2, snapshotId };
+        states.set(tabId, state);
+        return {
+          ...Result.Ok([]),
+          evidence: {
+            purpose: "snapshot",
+            generation: "fresh",
+            wholePage: true,
+            tabId,
+            ...state,
+            documentUrl: "https://example.test/",
+            signature: 1n,
+          },
+        };
+      },
+    );
+  expect(code(await click("a"))).toBe("VERIFY_REQUIRED");
+  expect((await refresh("a", "a2")).ok).toBe(true);
+  recovery.startIteration(new Map([["a", "a2"]]));
+  expect(code(await click("a"))).toBe("VERIFY_REQUIRED");
+  expect((await refresh("b", "b2")).ok).toBe(true);
+  expect(code(await click("b"))).toBe("VERIFY_REQUIRED");
+  recovery.startIteration(new Map());
+  expect(code(await click("b"))).toBe("VERIFY_REQUIRED");
+  recovery.startIteration(new Map([["b", "b2"]]));
+  // An earlier call from this batch invalidated the observation before the click.
+  states.set("b", { revision: 3, snapshotId: "invalidated" });
+  expect(code(await click("b"))).toBe("VERIFY_REQUIRED");
+  expect((await refresh("b", "b3")).ok).toBe(true);
+  recovery.startIteration(new Map([["b", "b3"]]));
+  expect((await click("b")).ok).toBe(true);
 });

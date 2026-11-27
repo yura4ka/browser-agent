@@ -17,7 +17,7 @@ import {
 } from "./browserProjection";
 import { completeBatches } from "./contextGroups";
 import { browserData, messageBytes, type TurnEvidence } from "./TurnEvidence";
-import type { TurnLoopRecovery } from "./TurnLoopRecovery";
+import type { TurnToolRecovery } from "./TurnToolRecovery";
 
 type Projection = {
   messages: CanonicalMessage[];
@@ -33,7 +33,7 @@ type Input = {
   activeTab?: string;
   checkpoint?: TaskCheckpoint;
   verification?: ReadonlyMap<string, string | undefined>;
-  loopRecovery?: TurnLoopRecovery["handoff"];
+  loopRecovery?: TurnToolRecovery["handoff"];
   withheldTools?: ReadonlySet<string>;
 };
 
@@ -83,14 +83,27 @@ export class ContextManager {
     const pending = input.checkpoint?.pending.filter(({ tabId }) =>
       needsVerification(tabId),
     );
-    const requiredStatus = pending?.length
-      ? [
-          browserData(
-            "Pending browser actions — verify before retrying",
-            pending,
-          ),
-        ]
-      : [];
+    const branches = input.loopRecovery?.flatMap((item) =>
+      "branches" in item && item.branches ? [item.branches] : [],
+    );
+    const requiredStatus = [
+      ...(pending?.length
+        ? [
+            browserData(
+              "Pending browser actions — verify before retrying",
+              pending,
+            ),
+          ]
+        : []),
+      ...(branches?.length
+        ? [
+            browserData(
+              "Navigation recovery — tried links and untried current link labels",
+              branches,
+            ),
+          ]
+        : []),
+    ];
     const requestRoom =
       limit - messageBytes([...base, ...guidance, ...requiredStatus]);
     if (requestRoom < 0)

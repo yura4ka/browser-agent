@@ -16,10 +16,16 @@ import {
   readSectionText,
   readVisibleText,
 } from "./elementProjection";
-import type { ObservationState, ReportBrowserEvidence } from "./evidence";
+import type {
+  DocumentIdentity,
+  ObservationState,
+  ReportBrowserEvidence,
+} from "./evidence";
 import {
+  type Entry,
   type Observation,
   type ObservationNode,
+  recoveryTarget,
   sectionRange,
 } from "./observationIndex";
 import { elementSearchKey } from "./observationRendering";
@@ -36,6 +42,11 @@ import type {
   TabInfo,
   TextReadTarget,
 } from "./types";
+
+function recoveryLinkLabel({ role, name }: Entry): string | undefined {
+  const label = name?.trim().replace(/\s+/g, " ").slice(0, 80);
+  if (role === "link" && label && !/[/\\?=&%]/.test(label)) return label;
+}
 
 export class BrowserService {
   private readonly observations = new BrowserObservations();
@@ -144,18 +155,25 @@ export class BrowserService {
     destination?: string,
   ) {
     return this.withTab(session, tabId, async (tab) => {
+      const from = this.documentIdentity(tab.page);
       this.observations.invalidate(
         tab.page,
         destination ? "navigation-start" : "reload-start",
       );
       const result = await Result.fromPromise(change(tab.page));
 
-      if (destination && this.policy.canAccessTab(session, tab).ok) {
+      const to = this.documentIdentity(tab.page);
+      if (
+        destination &&
+        result.ok &&
+        this.policy.canAccessTab(session, tab).ok
+      ) {
         report?.({
           purpose: "navigation",
           tabId,
           revision: this.observations.revision(tab.page),
           destination: new URL(destination).href,
+          transition: from.id !== to.id ? { from, to } : undefined,
         });
       }
 
@@ -242,6 +260,7 @@ export class BrowserService {
               tabId: tab.id,
               revision: this.observations.revision(page),
               snapshotId: observation.id,
+              document: this.documentIdentity(page),
               queryKey: elementSearchKey(search),
             });
           }
@@ -266,10 +285,20 @@ export class BrowserService {
                   facts: result.value.facts,
                   truncated: result.value.truncated,
                 },
+                links:
+                  !scope && observation.wholePage
+                    ? result.value.shown
+                        .flatMap(({ entry }) => {
+                          const label = recoveryLinkLabel(entry);
+                          return label ? [label] : [];
+                        })
+                        .slice(0, 12)
+                    : undefined,
               }),
           tabId: tab.id,
           revision: this.observations.revision(page),
           snapshotId: observation.id,
+          document: this.documentIdentity(page),
           generation,
           wholePage: observation.wholePage && !scope,
           documentUrl: page.url(),
@@ -533,7 +562,7 @@ export class BrowserService {
       if (!current.ok) return current;
       if (!connected.ok || !connected.value) return staleRef("ref");
 
-      const before = reportNavigation && tab.page.url();
+      const before = reportNavigation && this.documentIdentity(tab.page);
       const source = reportNavigation
         ? this.observations.latest(tab.page, session.sessionId)
         : undefined;
@@ -561,17 +590,26 @@ export class BrowserService {
         );
       }
 
-      if (reportNavigation) {
-        const destination = tab.page.url();
+      if (
+        reportNavigation &&
+        before &&
+        this.policy.canAccessTab(session, tab).ok
+      ) {
+        const to = this.documentIdentity(tab.page);
         if (
-          before !== destination &&
+          before.id !== to.id &&
           this.observations.revision(tab.page) > revision
         ) {
           reportNavigation({
             purpose: "navigation",
             tabId: tab.id,
             revision: this.observations.revision(tab.page),
-            destination,
+            destination: tab.page.url(),
+            transition: {
+              from: before,
+              to,
+              label: entry && recoveryLinkLabel(entry),
+            },
             ...(sourceHeading && label
               ? { link: { sourceHeading, label } }
               : {}),
@@ -625,6 +663,7 @@ export class BrowserService {
           tabId: tab.id,
           revision: this.observations.revision(tab.page),
           snapshotId: input.snapshotId,
+          document: this.documentIdentity(tab.page),
         };
         if (typeof result.value !== "string") {
           const { content, excerpt } = result.value;
@@ -761,10 +800,27 @@ export class BrowserService {
     const tab = this.resolveAuthorizedTab(session, tabId);
     if (!tab.ok || tab.value.page.isClosed()) return undefined;
 
+    const observation = this.observations.latest(
+      tab.value.page,
+      session.sessionId,
+    );
     return {
       revision: this.observations.revision(tab.value.page),
-      snapshotId: this.observations.latest(tab.value.page, session.sessionId)
-        ?.id,
+      document: this.documentIdentity(tab.value.page),
+      snapshotId: observation?.id,
+      targetKey:
+        observation &&
+        ((ref) => {
+          const node = observation.issued.get(ref);
+          return node && recoveryTarget(observation, node);
+        }),
+    };
+  }
+
+  private documentIdentity(page: Page): DocumentIdentity {
+    return {
+      id: this.observations.documentId(page),
+      route: Bun.hash(page.url()),
     };
   }
 

@@ -1,139 +1,128 @@
-import type { ToolCall } from "@/core/messages";
+import { browserDebug } from "@/core/browserDebug";
+import { browserTabIdSchema } from "@/core/taskCheckpoint";
 import { ToolFailure } from "@/core/toolFailure";
-import { isRecoverySnapshot } from "@/services/browser/evidence";
-import type { ToolResult } from "@/tools/types";
 
-type LoopGuard = {
+type Phase = "stalled" | "trying-alternatives" | "exhausted";
+const ALTERNATIVE_ROUNDS = 2;
+
+type Scope =
+  | { kind: "read"; keys: Set<string>; route?: bigint; tool: string }
+  | { kind: "retry"; callKey: string; context: string; tool: string }
+  | { kind: "scroll"; route?: bigint }
+  | { kind: "open"; entry: string }
+  | { kind: "verification" | "cycle" };
+
+type Stall = {
   key: string;
   tabId?: string;
   warning: ToolFailure;
-  limit: "NO_PROGRESS_LIMIT" | "RETRY_LIMIT";
-  blocks: (call: ToolCall) => boolean;
-  accepts: (call: ToolCall, result: ToolResult, novel: boolean) => boolean;
-  allowsQueuedCall?: (call: ToolCall) => boolean;
-  probe?: (call: ToolCall, snapshotIncluded: boolean) => string | undefined;
-  followUpProbes?: boolean;
-  canRefresh?: boolean;
-  withheldTool?: string;
+  scope: Scope;
 };
 
-type Episode = LoopGuard & {
-  attempts?: Set<string>;
-  advanced?: boolean;
-  refreshed?: string;
-  refreshUsed?: boolean;
+type Episode = Stall & {
+  phase: Phase;
+  rounds: number;
+  shown: boolean;
+  deferred: boolean;
 };
 
 export class TurnLoopRecovery {
-  private readonly pending = new Map<string, Episode>();
-  private active: Episode[] = [];
-  private included: ReadonlyMap<string, string> = new Map();
+  private readonly episodes = new Map<string, Episode>();
 
-  constructor(
-    private readonly isCurrent: (tabId: string, snapshotId: string) => boolean,
-  ) {}
-
-  get handoff(): readonly Episode[] {
-    return [...this.pending.values()].filter((guard) => !guard.advanced);
+  get handoff() {
+    return [...this.episodes.values()].map(
+      ({ key, tabId, phase, warning }) => ({
+        key,
+        tabId,
+        phase,
+        warning:
+          phase === "exhausted"
+            ? new ToolFailure(
+                warning.kind,
+                warning.message.replace(/^\w+: /, ""),
+                `Previous alternatives did not make progress. ${warning.hint} If no viable alternative remains, report the blocker now.`,
+              )
+            : warning,
+      }),
+    );
   }
 
-  start(included: ReadonlyMap<string, string>): void {
-    this.included = included;
-    this.active = [...this.handoff];
-    this.pending.clear();
+  get current(): Iterable<Episode> {
+    return this.episodes.values();
   }
 
-  resolve(key: string): void {
-    const guard = this.active.find((episode) => episode.key === key);
-    if (guard) guard.advanced = true;
-  }
-
-  stall(guard: LoopGuard): ToolFailure {
-    // A warning in a batch is not yet a model opportunity. Keep the first
-    // warning and don't renew an already active episode.
-    if (
-      !this.active.some(({ key }) => key === guard.key) &&
-      !this.pending.has(guard.key)
-    )
-      this.pending.set(guard.key, guard);
-    return guard.warning;
-  }
-
-  block(call: ToolCall): ToolFailure | undefined {
-    for (const guard of this.pending.values()) {
-      if (guard.blocks(call) && !guard.allowsQueuedCall?.(call))
-        return guard.warning;
+  start(): void {
+    for (const episode of this.episodes.values()) {
+      episode.shown = true;
+      if (episode.phase === "stalled") {
+        episode.phase = "trying-alternatives";
+        this.log(episode, episode.phase);
+      }
     }
-    const probes: [Episode, string][] = [];
-    for (const guard of this.active) {
-      if (!guard.blocks(call)) continue;
-      const snapshotId = guard.tabId && this.included.get(guard.tabId);
-      const visible =
-        !!guard.tabId &&
-        !!snapshotId &&
-        this.isCurrent(guard.tabId, snapshotId);
-      const probe = guard.probe?.(call, visible);
-      if (
-        probe &&
-        !guard.attempts?.has(probe) &&
-        (!guard.attempts?.size || (guard.followUpProbes && guard.advanced))
-      ) {
-        probes.push([guard, probe]);
+  }
+
+  clear(key: string): void {
+    const episode = this.episodes.get(key);
+    if (!episode) return;
+    this.episodes.delete(key);
+    this.log(episode, "cleared");
+  }
+
+  stall(stall: Stall): ToolFailure {
+    const previous = this.episodes.get(stall.key);
+    if (previous) {
+      if (previous.scope.kind === "read" && stall.scope.kind === "read") {
+        for (const key of stall.scope.keys) previous.scope.keys.add(key);
+      }
+      return previous.warning;
+    }
+    const episode: Episode = {
+      ...stall,
+      phase: "stalled",
+      rounds: 0,
+      shown: false,
+      deferred: false,
+    };
+    this.episodes.set(stall.key, episode);
+    this.log(episode, episode.phase);
+    return episode.warning;
+  }
+
+  finish(
+    awaitingDelivery: (episode: Episode) => boolean,
+    workingElsewhere: (episode: Episode) => boolean,
+  ): ToolFailure | undefined {
+    for (const episode of this.episodes.values()) {
+      if (!episode.shown) continue;
+      episode.shown = false;
+      if (workingElsewhere(episode)) continue;
+      if (!episode.deferred && awaitingDelivery(episode)) {
+        episode.deferred = true;
         continue;
       }
-      return guard.warning;
-    }
-    for (const [guard, probe] of probes) {
-      guard.attempts ??= new Set();
-      guard.attempts.add(probe);
-    }
-  }
-
-  observe(call: ToolCall, result: ToolResult, novel: boolean): void {
-    for (const guard of this.pending.values()) {
-      // Keep blocking duplicates until the batch ends, even if a distinct
-      // queued call already made the handoff unnecessary.
-      if (guard.allowsQueuedCall && guard.blocks(call))
-        guard.advanced ||= guard.accepts(call, result, novel);
-    }
-    const evidence = result.evidence;
-    for (const guard of this.active) {
-      guard.advanced ||= guard.accepts(call, result, novel);
-      if (
-        guard.canRefresh &&
-        !guard.refreshUsed &&
-        guard.tabId &&
-        !this.included.has(guard.tabId) &&
-        result.ok &&
-        evidence &&
-        isRecoverySnapshot(evidence) &&
-        evidence.tabId === guard.tabId
-      ) {
-        guard.refreshed = evidence.snapshotId;
+      if (episode.phase === "exhausted") {
+        return new ToolFailure(
+          episode.scope.kind === "retry" ||
+            episode.scope.kind === "verification"
+            ? "RETRY_LIMIT"
+            : "NO_PROGRESS_LIMIT",
+          episode.warning.message.replace(/^\w+: /, ""),
+          "Stopped after the model received the blocker and continued without progress.",
+        );
+      }
+      if (++episode.rounds >= ALTERNATIVE_ROUNDS) {
+        episode.phase = "exhausted";
+        this.log(episode, episode.phase);
       }
     }
   }
 
-  finish(): ToolFailure | undefined {
-    for (const guard of this.active) {
-      if (guard.advanced) continue;
-      if (
-        guard.tabId &&
-        guard.refreshed &&
-        this.isCurrent(guard.tabId, guard.refreshed)
-      ) {
-        this.pending.set(guard.key, {
-          ...guard,
-          refreshed: undefined,
-          refreshUsed: true,
-        });
-        continue;
-      }
-      return new ToolFailure(
-        guard.limit,
-        guard.warning.message.replace(/^\w+: /, ""),
-        "Stopped because the recovery attempt did not advance the task.",
-      );
-    }
+  private log({ tabId, scope, rounds }: Episode, transition: string) {
+    browserDebug("recovery.transition", {
+      tabId: browserTabIdSchema.safeParse(tabId).data,
+      scope: scope.kind,
+      transition,
+      rounds,
+    });
   }
 }

@@ -70,3 +70,36 @@ test("search ranks exact headings above mentions and leaves ref issuance to the 
   expect(matches.value.content).toContain("AMBIGUOUS_TARGET");
   expect(capture.issued.size).toBe(0);
 });
+
+test("recovery fingerprints ignore ref churn and ranking, but not changed candidates", () => {
+  const render = (
+    text: string,
+    refPrefix: string,
+    secondName = "Review policy",
+  ) => {
+    const capture = observation(
+      node(`${refPrefix}1`, "link", {
+        name: "Policy draft",
+        text: "See review policy",
+      }),
+      node(`${refPrefix}2`, "link", {
+        name: secondName,
+        text: "Compare the policy draft",
+      }),
+    );
+    const result = selectObservation("tab", capture, "fresh", undefined, {
+      tabId: "tab",
+      text,
+    });
+    if (!result.ok) throw result.error;
+    return result.value;
+  };
+  const old = render("policy draft", "old");
+  const refreshed = render("review policy", "new");
+  expect(old.shown[0]?.entry.ref).toBe("old1");
+  expect(refreshed.shown[0]?.entry.ref).toBe("new2");
+  expect(refreshed.signature).toBe(old.signature);
+  expect(render("policy draft", "new", "Updated policy").signature).not.toBe(
+    old.signature,
+  );
+});

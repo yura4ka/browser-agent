@@ -81,6 +81,15 @@ export function indexedRows(observation: Observation, scope?: ObservationNode) {
   return range ? rows.slice(range.order, range.end) : rows;
 }
 
+export function recoveryTarget(
+  observation: Observation,
+  node: ObservationNode,
+) {
+  const row = observation.index.byNode.get(node);
+  const { role, name, nearbyText } = node.entry;
+  return Bun.hash(JSON.stringify([role, name, nearbyText, row?.order]));
+}
+
 export function sectionRange(
   observation: Observation,
   heading: ObservationNode,
