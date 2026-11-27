@@ -40,49 +40,19 @@ export class DocumentRecoveryProgress {
     call: RecoveryCall,
     signal: RecoverySignal,
   ) {
-    const { transition, live, kind, output, text, viewport } = signal;
+    const { transition, live, kind, output } = signal;
     const navigated =
       !!transition && transition.from.route !== transition.to.route;
-    let sourceProgress = false;
-    if (live) {
-      for (const fact of signal.facts) {
-        if (document.facts.has(fact)) continue;
-        document.facts.add(fact);
-        sourceProgress = true;
-      }
-    }
-    const novelText = text !== undefined && !document.text.has(text);
-    if (text !== undefined) document.text.add(text);
+    const { sourceProgress, novelText } = recordEvidence(document, signal);
+    const changedControl = recordControl(document, call, signal);
+    const { changedOverview, changedView } = recordView(document, signal);
 
-    const controlKey = `${call.name}:${call.target ?? call.key}`;
-    let changedControl = false;
-    if (
-      output !== undefined &&
-      live &&
-      (kind === "control-state" || signal.readback)
-    ) {
-      const oldControl = document.controls.get(controlKey);
-      changedControl =
-        oldControl !== output && (oldControl !== undefined || signal.readback);
-      document.controls.set(controlKey, output);
-    }
-    const overview = live ? signal.whole?.signature : undefined;
-    const changedOverview =
-      overview !== undefined &&
-      document.overview !== undefined &&
-      overview !== document.overview;
-    const changedView =
-      changedOverview ||
-      (viewport !== undefined &&
-        document.viewport !== undefined &&
-        viewport !== document.viewport);
     if (changedControl || changedOverview) document.history.reads.clear();
     if (changedOverview) {
       document.history.misses.clear();
       document.history.candidates.clear();
     }
-    if (overview !== undefined) document.overview = overview;
-    if (viewport !== undefined) document.viewport = viewport;
+
     if (changedView || changedControl || navigated) {
       document.scrolls = 0;
       if (call.tabId)
@@ -105,6 +75,53 @@ export class DocumentRecoveryProgress {
       changedView,
     };
   }
+}
+
+function recordEvidence(document: DocumentProgress, signal: RecoverySignal) {
+  const { live, facts, text } = signal;
+  const previousFactCount = document.facts.size;
+  if (live) {
+    for (const fact of facts) document.facts.add(fact);
+  }
+  const sourceProgress = document.facts.size > previousFactCount;
+
+  const novelText = text !== undefined && !document.text.has(text);
+  if (text !== undefined) document.text.add(text);
+
+  return { sourceProgress, novelText };
+}
+
+function recordControl(
+  document: DocumentProgress,
+  call: RecoveryCall,
+  signal: RecoverySignal,
+): boolean {
+  const { output, live, kind, readback } = signal;
+  const isControlObservation = kind === "control-state" || readback;
+  if (output === undefined || !live || !isControlObservation) return false;
+
+  const key = `${call.name}:${call.target ?? call.key}`;
+  const previous = document.controls.get(key);
+  document.controls.set(key, output);
+  return previous !== output && (previous !== undefined || readback);
+}
+
+function recordView(document: DocumentProgress, signal: RecoverySignal) {
+  const { live, whole, viewport } = signal;
+  const overview = live ? whole?.signature : undefined;
+  const changedOverview =
+    overview !== undefined &&
+    document.overview !== undefined &&
+    overview !== document.overview;
+  const changedViewport =
+    viewport !== undefined &&
+    document.viewport !== undefined &&
+    viewport !== document.viewport;
+
+  if (overview !== undefined) document.overview = overview;
+  if (viewport !== undefined) document.viewport = viewport;
+
+  return { changedOverview, changedView: changedOverview || changedViewport };
 }
 
 export function sameRoute(a?: bigint, b?: bigint): boolean {
