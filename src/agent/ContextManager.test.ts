@@ -4,7 +4,8 @@ import type {
   ToolResultMessage,
   UserMessage,
 } from "@/core/messages";
-import { EMPTY_AGENT_USAGE } from "@/core/session";
+import { type AgentTurn, EMPTY_AGENT_USAGE } from "@/core/session";
+import type { TaskCheckpoint } from "@/core/taskCheckpoint";
 import { buildResponsesRequest } from "@/providers/ChatGPTPlan/ChatGPTPlanMessageBuilder";
 import { OpenRouterTransport } from "@/providers/OpenRouter/OpenRouterTransport";
 import type {
@@ -12,7 +13,7 @@ import type {
   ObservationState,
 } from "@/services/browser/evidence";
 import { ContextManager } from "./ContextManager";
-import { TurnEvidence } from "./TurnEvidence";
+import { browserData, TurnEvidence } from "./TurnEvidence";
 
 const active = "tab-aaaaa";
 const other = "tab-bbbbb";
@@ -306,7 +307,97 @@ test("a required mixed-batch snapshot and its guidance survive optional pruning 
     expect(encoded).not.toContain("private-value");
     expect(encoded).not.toContain("Never repeat this write payload");
     expect([...projected.value.recoverySnapshots]).toEqual([[active, "fresh"]]);
+
+    const unmatched = small.buildContext(
+      { ...input, verification: new Map([[active, "different-snapshot"]]) },
+      mode,
+    );
+    if (!unmatched.ok) throw unmatched.error;
+    expect(JSON.stringify(unmatched.value.messages)).toContain(
+      "needs verification",
+    );
+    expect(unmatched.value.recoverySnapshots.size).toBe(0);
   }
+});
+
+test("tight mode preserves required guidance in order but drops prior context", () => {
+  const priorTurn: AgentTurn = {
+    startTime: "",
+    endTime: "",
+    status: "failed",
+    provider: { id: "test", displayName: "Test" },
+    model: { id: "test", displayName: "Test" },
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Previous request" },
+          { type: "image", imageUrl: attachment },
+        ],
+      },
+    ],
+  };
+  const needsVerification = {
+    tabId: active,
+    action: "click",
+    outcome: "uncertain",
+  } as const;
+  const otherPending = {
+    tabId: other,
+    action: "navigate",
+    outcome: "executed",
+  } as const;
+  const checkpoint: TaskCheckpoint = {
+    facts: [],
+    pending: [needsVerification, otherPending],
+  };
+  const input = {
+    session: { ...session, turns: [priorTurn] },
+    newMessage: message,
+    turnMessages: [message],
+    evidence: new TurnEvidence(),
+    lookup: () => undefined,
+    checkpoint,
+    verification: new Map([[active, undefined]]),
+  };
+  const manager = new ContextManager();
+  const tight = manager.buildContext(input, "tight");
+  const normal = manager.buildContext(input);
+  if (!tight.ok) throw tight.error;
+  if (!normal.ok) throw normal.error;
+
+  const [system, guidance] = tight.value.messages;
+  expect(system).toEqual({ role: "system", content: session.systemPrompt });
+  expect(guidance).toMatchObject({
+    role: "system",
+    content: expect.stringContaining(`needs verification on: ${active}`),
+  });
+  const requiredStatus = browserData(
+    "Pending browser actions — verify before retrying",
+    [needsVerification],
+  );
+  expect(tight.value.messages).toEqual([
+    system,
+    guidance,
+    message,
+    requiredStatus,
+  ]);
+  expect(normal.value.messages).toEqual([
+    system,
+    { role: "user", content: [{ type: "text", text: "Previous request" }] },
+    {
+      role: "system",
+      content:
+        "Previous turn status: failed. Do not assume the task completed.",
+    },
+    guidance,
+    message,
+    requiredStatus,
+    browserData(
+      "Prior browser progress — action status, not permission or current refs",
+      { facts: [], pending: [otherPending] },
+    ),
+  ]);
 });
 
 test("serializes safe native pairs and projects unsafe mixed batches as data on both providers", async () => {
