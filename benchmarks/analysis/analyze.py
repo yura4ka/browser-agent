@@ -25,6 +25,7 @@ except ModuleNotFoundError as error:
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import PercentFormatter
 
 
 DIFFICULTY_ORDER = ["easy", "medium", "hard"]
@@ -75,9 +76,8 @@ def flatten_summary(summary: dict[str, Any]) -> dict[str, Any]:
     score = summary.get("score") if isinstance(summary.get("score"), dict) else {}
     provider_id = str(summary.get("providerId", "unknown"))
     model_id = str(summary.get("modelId", "unknown"))
-
-    input_tokens = number(metrics.get("inputTokens"), 0.0)
-    output_tokens = number(metrics.get("outputTokens"), 0.0)
+    usage = metrics.get("usage") if isinstance(metrics.get("usage"), dict) else {}
+    context = metrics.get("context") if isinstance(metrics.get("context"), dict) else {}
 
     return {
         "summaryPath": summary.get("summaryPath", ""),
@@ -95,14 +95,13 @@ def flatten_summary(summary: dict[str, Any]) -> dict[str, Any]:
         "elapsedMs": number(summary.get("elapsedMs"), 0.0),
         "toolCallCount": number(metrics.get("toolCallCount"), 0.0),
         "failedToolCallCount": number(metrics.get("failedToolCallCount"), 0.0),
-        "navigationAttemptCount": number(metrics.get("navigationAttemptCount"), 0.0),
-        "screenshotCount": number(metrics.get("screenshotCount"), 0.0),
-        "htmlReadCount": number(metrics.get("htmlReadCount"), 0.0),
-        "ariaSnapshotCount": number(metrics.get("ariaSnapshotCount"), 0.0),
-        "inputTokens": input_tokens,
-        "outputTokens": output_tokens,
-        "totalTokens": input_tokens + output_tokens,
-        "costUsd": number(metrics.get("costUsd"), 0.0),
+        "inputTokens": number(usage.get("inputTokens")),
+        "outputTokens": number(usage.get("outputTokens")),
+        "totalTokens": number(usage.get("totalTokens")),
+        "costUsd": number(usage.get("costUsd")),
+        "contextInputTokens": number(context.get("inputTokens")),
+        "contextOutputTokens": number(context.get("outputTokens")),
+        "contextTotalTokens": number(context.get("totalTokens")),
         "toolCallCountsByName": metrics.get("toolCallCountsByName", {}),
     }
 
@@ -134,17 +133,20 @@ def build_runs_frame(summaries: list[dict[str, Any]]) -> pd.DataFrame:
                 "toolCallCount",
                 "failedToolCallCount",
                 "toolErrorRate",
-                "navigationAttemptCount",
-                "screenshotCount",
-                "htmlReadCount",
-                "ariaSnapshotCount",
                 "inputTokens",
                 "outputTokens",
                 "totalTokens",
                 "costUsd",
+                "contextInputTokens",
+                "contextOutputTokens",
+                "contextTotalTokens",
                 "toolCallCountsByName",
             ]
         )
+
+    shared_ids = df.groupby("modelId")["providerId"].transform("nunique").gt(1)
+    if shared_ids.any():
+        df["modelLabel"] = df["model"]
 
     case_max_scores = df.groupby("caseId")["rawMaxScore"].transform("max")
     df["effectiveMaxScore"] = df["rawMaxScore"].fillna(case_max_scores).fillna(0.0)
@@ -419,6 +421,7 @@ def plot_grouped_bars(
     ylim: tuple[float, float] | None = None,
     legend_title: str = "difficulty",
     label_formatter: Any = format_number_label,
+    percent_axis: bool = False,
 ) -> None:
     if pivot.empty:
         return
@@ -439,6 +442,8 @@ def plot_grouped_bars(
     plt.ylabel(ylabel)
     if ylim is not None:
         plt.ylim(*ylim)
+    if percent_axis:
+        plt.gca().yaxis.set_major_formatter(PercentFormatter(xmax=1.0))
     plt.xticks(x, wrapped_labels([str(value) for value in pivot.index]), rotation=30, ha="right")
     plt.legend(title=legend_title)
     plt.grid(axis="y", alpha=0.25)
@@ -517,86 +522,110 @@ def plot_tool_error_rate_by_difficulty(df: pd.DataFrame, plots_dir: Path) -> Non
     )
 
 
-def plot_tool_usage_by_difficulty(
-    tool_usage: pd.DataFrame, plots_dir: Path, top_tools: int
+def plot_tool_usage(
+    tool_usage: pd.DataFrame,
+    title: str,
+    output_path: Path,
+    top_tools: int,
+    model_labels: list[str] | None = None,
 ) -> None:
-    if tool_usage.empty:
+    if tool_usage.empty and not model_labels:
         return
 
-    for difficulty, difficulty_df in tool_usage.groupby("difficulty", dropna=False):
-        top_names = (
-            difficulty_df.groupby("toolName")["toolCallCount"]
-            .sum()
-            .sort_values(ascending=False)
-            .head(top_tools)
-            .index
-        )
-        plot_df = difficulty_df.copy()
-        plot_df["plotToolName"] = np.where(
-            plot_df["toolName"].isin(top_names), plot_df["toolName"], "other"
-        )
-        pivot = plot_df.pivot_table(
+    pivot = pd.DataFrame()
+    if not tool_usage.empty:
+        pivot = tool_usage.pivot_table(
             index="modelLabel",
-            columns="plotToolName",
+            columns="toolName",
             values="toolCallCount",
             aggfunc="sum",
             fill_value=0.0,
         )
-        if pivot.empty:
-            continue
+    if model_labels is not None:
+        pivot = pivot.reindex(index=model_labels, fill_value=0.0)
 
-        totals = pivot.sum(axis=1).sort_values(ascending=True)
-        pivot = pivot.loc[totals.index]
-        columns = pivot.sum(axis=0).sort_values(ascending=False).index.tolist()
-        if "other" in columns:
-            columns = [column for column in columns if column != "other"] + ["other"]
-        pivot = pivot[columns]
+    totals = pivot.sum(axis=1).sort_values(ascending=True)
+    columns = pivot.sum(axis=0).sort_values(ascending=False).index
+    pivot = pivot.loc[totals.index, columns[:top_tools]].copy()
+    if len(columns) > top_tools:
+        other_label = "other"
+        while other_label in columns:
+            other_label = f"{other_label} (grouped)"
+        pivot[other_label] = totals - pivot.sum(axis=1)
 
-        height = max(4.8, len(pivot.index) * 0.75)
-        plt.figure(figsize=(10.5, height))
-        axis = plt.gca()
-        left = np.zeros(len(pivot.index))
-        y = np.arange(len(pivot.index))
-        for column in pivot.columns:
-            values = pivot[column].to_numpy(dtype=float)
-            plt.barh(y, values, left=left, label=str(column))
-            for row_index, value in enumerate(values):
-                if value <= 0:
-                    continue
-                axis.text(
-                    left[row_index] + value / 2,
-                    y[row_index],
-                    format_number_label(float(value)),
-                    ha="center",
-                    va="center",
-                    fontsize=8,
-                )
-            left += values
+    height = max(4.8, len(pivot.index) * 0.75)
+    plt.figure(figsize=(10.5, height))
+    axis = plt.gca()
+    left = np.zeros(len(pivot.index))
+    y = np.arange(len(pivot.index))
+    for column in pivot.columns:
+        values = pivot[column].to_numpy(dtype=float)
+        axis.barh(y, values, left=left, label=str(column))
+        for row_index, value in enumerate(values):
+            if value <= 0:
+                continue
+            axis.text(
+                left[row_index] + value / 2,
+                y[row_index],
+                format_number_label(float(value)),
+                ha="center",
+                va="center",
+                fontsize=8,
+            )
+        left += values
 
-        plt.title(f"Tool Usage by Model: {difficulty}")
-        plt.xlabel("tool call count")
-        plt.yticks(y, wrapped_labels([str(value) for value in pivot.index], width=32))
-        plt.grid(axis="x", alpha=0.25)
-        plt.legend(title="tool", bbox_to_anchor=(1.02, 1), loc="upper left")
-        finish_plot(plots_dir / f"tool_usage_{sanitize_filename(str(difficulty))}.png")
+    axis.set_title(title)
+    axis.set_xlabel("tool call count")
+    axis.set_yticks(y, wrapped_labels([str(value) for value in pivot.index], width=32))
+    axis.grid(axis="x", alpha=0.25)
+    if len(pivot.columns):
+        axis.legend(title="tool", bbox_to_anchor=(1.02, 1), loc="upper left")
+    else:
+        axis.set_xlim(0, 1)
+    finish_plot(output_path)
 
 
-def plot_average_tokens_per_run_by_site(df: pd.DataFrame, plots_dir: Path) -> None:
-    grouped = df.groupby(["modelLabel", "site"], dropna=False).apply(
-        lambda group: safe_divide(group["totalTokens"].sum(), len(group))
-    )
-    grouped = grouped.rename("averageTokensPerRun").reset_index()
-    if grouped.empty:
-        return
+def plot_tool_usage_by_difficulty(
+    tool_usage: pd.DataFrame, plots_dir: Path, top_tools: int
+) -> None:
+    for difficulty, difficulty_df in tool_usage.groupby("difficulty", dropna=False):
+        plot_tool_usage(
+            difficulty_df,
+            f"Tool Usage by Model: {difficulty}",
+            plots_dir / f"tool_usage_{sanitize_filename(str(difficulty))}.png",
+            top_tools,
+        )
 
-    pivot = grouped.pivot(index="modelLabel", columns="site", values="averageTokensPerRun")
+
+def plot_metrics_by_site(df: pd.DataFrame, plots_dir: Path) -> None:
+    grouped = df.groupby(["modelLabel", "site"], dropna=False)
+    means = grouped[["totalTokens", "elapsedMs"]].mean()
+    scores = grouped[["effectiveTotalScore", "effectiveMaxScore"]].sum()
+    points_rate = safe_divide(scores["effectiveTotalScore"], scores["effectiveMaxScore"])
+
     plot_grouped_bars(
-        pivot,
+        means["totalTokens"].unstack("site"),
         "Average Tokens Per Run by Site",
         "average tokens per run",
         plots_dir / "average_tokens_per_run_by_site.png",
         legend_title="site",
-        label_formatter=format_number_label,
+    )
+    plot_grouped_bars(
+        means["elapsedMs"].unstack("site") / 1000,
+        "Average Elapsed Time by Site",
+        "average elapsed time (seconds)",
+        plots_dir / "average_elapsed_time_by_site.png",
+        legend_title="site",
+    )
+    plot_grouped_bars(
+        points_rate.unstack("site"),
+        "Points-Based Success by Site",
+        "points earned (%)",
+        plots_dir / "points_success_by_site.png",
+        ylim=(0.0, 1.0),
+        legend_title="site",
+        label_formatter=format_rate_label,
+        percent_axis=True,
     )
 
 
@@ -613,7 +642,14 @@ def write_plots(df: pd.DataFrame, tool_usage: pd.DataFrame, output_dir: Path, to
     plot_points_success_all_runs(df, plots_dir)
     plot_tool_error_rate_by_difficulty(df, plots_dir)
     plot_tool_usage_by_difficulty(tool_usage, plots_dir, top_tools)
-    plot_average_tokens_per_run_by_site(df, plots_dir)
+    plot_tool_usage(
+        tool_usage,
+        "Tool Usage by Model: All Difficulties",
+        plots_dir / "tool_usage_by_model.png",
+        top_tools,
+        model_labels=sorted(df["modelLabel"].unique()),
+    )
+    plot_metrics_by_site(df, plots_dir)
 
 
 def print_report(model_summary: pd.DataFrame, output_dir: Path) -> None:

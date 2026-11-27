@@ -258,26 +258,32 @@ describe("benchmark scoring", () => {
     const events: AgentEvent[] = [
       {
         type: "tool-call",
-        call: { callId: "1", toolName: "browser_navigate", args: {} },
+        call: { callId: "1", toolName: "navigate", args: {} },
       },
       {
         type: "tool-call",
-        call: { callId: "2", toolName: "browser_screenshot", args: {} },
+        call: { callId: "2", toolName: "futureTool", args: {} },
       },
       {
         type: "tool-result",
         callId: "2",
         result: { ok: false, error: new Error("boom") },
       },
+      {
+        type: "tool-call",
+        call: { callId: "3", toolName: "futureTool", args: {} },
+      },
     ];
 
     const metrics = summarizeMetrics(events);
 
-    expect(metrics.toolCallCount).toBe(2);
+    expect(metrics.toolCallCount).toBe(3);
     expect(metrics.failedToolCallCount).toBe(1);
-    expect(metrics.navigationAttemptCount).toBe(1);
-    expect(metrics.screenshotCount).toBe(1);
-    expect(metrics.eventCounts["tool-call"]).toBe(2);
+    expect(metrics.toolCallCountsByName).toEqual({
+      navigate: 1,
+      futureTool: 2,
+    });
+    expect(metrics.eventCounts["tool-call"]).toBe(3);
   });
 
   test("reports cumulative usage and latest context separately across sessions", () => {

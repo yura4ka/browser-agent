@@ -34,9 +34,8 @@ Important files:
 | `metrics.toolCallCount` | Total browser/tool calls. |
 | `metrics.toolCallCountsByName` | Tool usage by tool name. |
 | `metrics.failedToolCallCount` | Failed tool calls. |
-| `metrics.navigationAttemptCount` | Navigation attempts. |
-| `metrics.screenshotCount`, `metrics.htmlReadCount`, `metrics.ariaSnapshotCount` | Browser observation strategy signals. |
-| `metrics.inputTokens`, `metrics.outputTokens`, `metrics.costUsd` | Usage and cost when available from sessions. |
+| `metrics.usage` | Cumulative `inputTokens`, `outputTokens`, `totalTokens`, and `costUsd` across sessions. |
+| `metrics.context` | `inputTokens`, `outputTokens`, and `totalTokens` for the latest context of each session, summed across sessions. |
 
 ## Common Questions
 
@@ -47,7 +46,7 @@ Use grouped summaries to compare:
 | Which model solves the most tasks? | Success rate and mean normalized score by model. |
 | Which categories are hardest? | Success rate by site and difficulty. |
 | Which model is most efficient? | Median latency, total tokens, and total cost. |
-| Which model uses the browser effectively? | Tool-call mix, failed tool calls, HTML/ARIA/screenshot usage. |
+| Which model uses the browser effectively? | Observed tool-call mix and failed tool calls. |
 | How noisy are results? | Score standard deviation across repetitions and seeds. |
 
 ## TSV Aggregation
@@ -70,21 +69,17 @@ bun run bench:aggregate --dir data/benchmark-runs --jsonl data/benchmark-runs/ru
 
 Each row includes identifiers, parsed site/difficulty/seed, status, pass/fail, score fields, latency, token usage, cost, and tool-count metrics.
 
-## Python Starter
+## Python Analysis
 
-Run the dependency-free Python starter:
-
-```sh
-python3 benchmarks/analysis/analyze.py --dir data/benchmark-runs
-```
-
-It reads `summary.json` files and prints a grouped TSV report. Use `--jsonl <path>` to also export flattened rows:
+With NumPy, Pandas, and Matplotlib installed:
 
 ```sh
-python3 benchmarks/analysis/analyze.py --dir data/benchmark-runs --jsonl /tmp/benchmark-runs.jsonl
+python3 benchmarks/analysis/analyze.py --dir data/benchmark-runs --out benchmarks/analysis/out
 ```
 
-The script intentionally uses only the Python standard library. For richer analysis, load the JSONL output in Pandas and compute confidence intervals or plots externally.
+The script reads `summary.json` files in the current format and writes CSVs, a Markdown results table, and PNG plots. Use `--no-plots` to skip the plots or `--top-tools` to change how many tool names are shown individually.
+
+Site comparison plots show average tokens and elapsed seconds per run, plus the percentage of possible points earned. Tool usage plots use tool names recorded in the runs and show totals both by difficulty and across all difficulties.
 
 ## Repetition Examples
 

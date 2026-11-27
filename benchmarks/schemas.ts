@@ -162,10 +162,6 @@ export const RunSummarySchema = z.object({
   metrics: z.object({
     toolCallCount: z.number().int().nonnegative().default(0),
     failedToolCallCount: z.number().int().nonnegative().default(0),
-    navigationAttemptCount: z.number().int().nonnegative().default(0),
-    screenshotCount: z.number().int().nonnegative().default(0),
-    htmlReadCount: z.number().int().nonnegative().default(0),
-    ariaSnapshotCount: z.number().int().nonnegative().default(0),
     eventCounts: z
       .record(z.string().min(1), z.number().int().nonnegative())
       .default({}),

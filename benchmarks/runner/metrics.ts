@@ -20,18 +20,17 @@ export function summarizeMetrics(
 ) {
   const toolResults = events.filter((event) => event.type === "tool-result");
   const eventCounts: Record<string, number> = {};
-  const toolCallCountsByName: Record<string, number> = {};
-  const navigateTool = "browser_navigate";
-  const screenshotTool = "browser_screenshot";
-  const htmlTool = "browser_get_html_content";
-  const ariaTool = "browser_get_aria_snapshot";
+  const toolCallCountsByName = new Map<string, number>();
 
   for (const event of events) {
     eventCounts[event.type] = (eventCounts[event.type] ?? 0) + 1;
 
     if (event.type === "tool-call") {
-      toolCallCountsByName[event.call.toolName] =
-        (toolCallCountsByName[event.call.toolName] ?? 0) + 1;
+      const { toolName } = event.call;
+      toolCallCountsByName.set(
+        toolName,
+        (toolCallCountsByName.get(toolName) ?? 0) + 1,
+      );
     }
   }
 
@@ -49,14 +48,10 @@ export function summarizeMetrics(
   }
 
   return {
-    toolCallCount: events.filter((event) => event.type === "tool-call").length,
+    toolCallCount: eventCounts["tool-call"] ?? 0,
     failedToolCallCount: toolResults.filter((event) => !event.result.ok).length,
-    navigationAttemptCount: toolCallCountsByName[navigateTool] ?? 0,
-    screenshotCount: toolCallCountsByName[screenshotTool] ?? 0,
-    htmlReadCount: toolCallCountsByName[htmlTool] ?? 0,
-    ariaSnapshotCount: toolCallCountsByName[ariaTool] ?? 0,
     eventCounts,
-    toolCallCountsByName,
+    toolCallCountsByName: Object.fromEntries(toolCallCountsByName),
     usage,
     context,
   };
