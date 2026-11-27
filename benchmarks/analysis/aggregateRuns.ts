@@ -96,9 +96,13 @@ function printAggregate(groups: Group[]): void {
       "meanScore",
       "scoreStddev",
       "medianLatencyMs",
-      "inputTokens",
-      "outputTokens",
-      "costUsd",
+      "usage.inputTokens",
+      "usage.outputTokens",
+      "usage.totalTokens",
+      "usage.costUsd",
+      "context.inputTokens",
+      "context.outputTokens",
+      "context.totalTokens",
     ].join("\t"),
   );
 
@@ -109,6 +113,8 @@ function printAggregate(groups: Group[]): void {
     );
     const successRate =
       group.runs.filter((run) => run.score?.passed).length / group.runs.length;
+    const sumMetric = (select: (metrics: RunSummary["metrics"]) => number) =>
+      group.runs.reduce((sum, run) => sum + select(run.metrics), 0);
 
     console.log(
       [
@@ -124,17 +130,13 @@ function printAggregate(groups: Group[]): void {
         ),
         stddev(scores).toFixed(3),
         median(group.runs.map((run) => run.elapsedMs)).toFixed(0),
-        group.runs.reduce(
-          (sum, run) => sum + (run.metrics.inputTokens ?? 0),
-          0,
-        ),
-        group.runs.reduce(
-          (sum, run) => sum + (run.metrics.outputTokens ?? 0),
-          0,
-        ),
-        group.runs
-          .reduce((sum, run) => sum + (run.metrics.costUsd ?? 0), 0)
-          .toFixed(6),
+        sumMetric((metrics) => metrics.usage.inputTokens),
+        sumMetric((metrics) => metrics.usage.outputTokens),
+        sumMetric((metrics) => metrics.usage.totalTokens),
+        sumMetric((metrics) => metrics.usage.costUsd).toFixed(6),
+        sumMetric((metrics) => metrics.context.inputTokens),
+        sumMetric((metrics) => metrics.context.outputTokens),
+        sumMetric((metrics) => metrics.context.totalTokens),
       ].join("\t"),
     );
   }
@@ -166,9 +168,8 @@ function toJsonlRow(summary: RunSummary): Record<string, unknown> {
     screenshotCount: summary.metrics.screenshotCount,
     htmlReadCount: summary.metrics.htmlReadCount,
     ariaSnapshotCount: summary.metrics.ariaSnapshotCount,
-    inputTokens: summary.metrics.inputTokens ?? 0,
-    outputTokens: summary.metrics.outputTokens ?? 0,
-    costUsd: summary.metrics.costUsd ?? 0,
+    usage: summary.metrics.usage,
+    context: summary.metrics.context,
     toolCallCountsByName: summary.metrics.toolCallCountsByName,
   };
 }

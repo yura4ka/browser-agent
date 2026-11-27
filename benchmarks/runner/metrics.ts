@@ -1,5 +1,5 @@
 import type { AgentEvent } from "@/agent/types";
-import type { AgentSession } from "@/core/session";
+import { type AgentSession, EMPTY_AGENT_CONTEXT } from "@/core/session";
 
 export function extractFinalAssistantText(
   events: AgentEvent[],
@@ -16,7 +16,7 @@ export function extractFinalAssistantText(
 
 export function summarizeMetrics(
   events: AgentEvent[],
-  sessions: AgentSession[] = [],
+  sessions: Pick<AgentSession, "usage" | "context">[] = [],
 ) {
   const toolResults = events.filter((event) => event.type === "tool-result");
   const eventCounts: Record<string, number> = {};
@@ -35,14 +35,18 @@ export function summarizeMetrics(
     }
   }
 
-  const usage = sessions.reduce(
-    (total, session) => ({
-      inputTokens: total.inputTokens + session.usage.inputTokens,
-      outputTokens: total.outputTokens + session.usage.outputTokens,
-      costUsd: total.costUsd + session.usage.cost,
-    }),
-    { inputTokens: 0, outputTokens: 0, costUsd: 0 },
-  );
+  const usage = { ...EMPTY_AGENT_CONTEXT, costUsd: 0 };
+  const context = { ...EMPTY_AGENT_CONTEXT };
+  for (const session of sessions) {
+    usage.inputTokens += session.usage.inputTokens;
+    usage.outputTokens += session.usage.outputTokens;
+    usage.totalTokens += session.usage.totalTokens;
+    usage.costUsd += session.usage.cost;
+
+    context.inputTokens += session.context.inputTokens;
+    context.outputTokens += session.context.outputTokens;
+    context.totalTokens += session.context.totalTokens;
+  }
 
   return {
     toolCallCount: events.filter((event) => event.type === "tool-call").length,
@@ -53,8 +57,7 @@ export function summarizeMetrics(
     ariaSnapshotCount: toolCallCountsByName[ariaTool] ?? 0,
     eventCounts,
     toolCallCountsByName,
-    inputTokens: usage.inputTokens,
-    outputTokens: usage.outputTokens,
-    costUsd: usage.costUsd,
+    usage,
+    context,
   };
 }

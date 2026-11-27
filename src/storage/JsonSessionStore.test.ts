@@ -6,6 +6,7 @@ import { Result } from "@/core/Result";
 import {
   type AgentSession,
   type AgentTurn,
+  EMPTY_AGENT_CONTEXT,
   EMPTY_AGENT_USAGE,
 } from "@/core/session";
 import { SYSTEM_PROMPT } from "@/core/systemPrompt";
@@ -51,6 +52,7 @@ function createSession(input: Partial<AgentSession> = {}): AgentSession {
     systemPrompt: "System prompt",
     selectedModel: { providerId: "openrouter", modelId: "model-id" },
     turns: [],
+    context: EMPTY_AGENT_CONTEXT,
     usage: EMPTY_AGENT_USAGE,
     ...input,
   };
@@ -73,7 +75,31 @@ describe("JsonSessionStore", () => {
 
     expect(getResult.value).toEqual(createResult.value);
     expect(getResult.value?.systemPrompt).toBe(SYSTEM_PROMPT);
+    expect(getResult.value?.context).toEqual(EMPTY_AGENT_CONTEXT);
     expect(getResult.value?.usage).toEqual(EMPTY_AGENT_USAGE);
+  });
+
+  test("persists context and cumulative usage separately", async () => {
+    const store = new JsonSessionStore(await createTempDirectory());
+    const session = createSession({
+      context: { inputTokens: 10, outputTokens: 3, totalTokens: 13 },
+      usage: { cost: 0.25, inputTokens: 20, outputTokens: 7, totalTokens: 27 },
+    });
+
+    expect(await store.saveSession(session)).toEqual(Result.Ok(undefined));
+    expect(await store.getSession(session.id)).toEqual(Result.Ok(session));
+  });
+
+  test("rejects saved sessions without context", async () => {
+    const directory = await createTempDirectory();
+    const store = new JsonSessionStore(directory);
+    const session = createSession({ id: "legacy" });
+    await Bun.write(
+      join(directory, "legacy.json"),
+      JSON.stringify({ ...session, context: undefined }),
+    );
+
+    expect(Result.isErr(await store.getSession(session.id))).toBe(true);
   });
 
   test("saves and lists session summaries sorted by latest turn", async () => {

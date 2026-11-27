@@ -6,6 +6,7 @@ import { Result } from "@/core/Result";
 import {
   type AgentSession,
   type AgentTurn,
+  EMPTY_AGENT_CONTEXT,
   EMPTY_AGENT_USAGE,
 } from "@/core/session";
 import type {
@@ -93,6 +94,7 @@ function createSession(input: Partial<AgentSession> = {}): AgentSession {
       modelId: "test-model",
     },
     turns: [],
+    context: EMPTY_AGENT_CONTEXT,
     usage: EMPTY_AGENT_USAGE,
     ...input,
   };

@@ -4,6 +4,7 @@ import { Result } from "@/core/Result";
 import {
   type AgentSession,
   agentSessionSchema,
+  EMPTY_AGENT_CONTEXT,
   EMPTY_AGENT_USAGE,
 } from "@/core/session";
 import { SYSTEM_PROMPT } from "@/core/systemPrompt";
@@ -25,6 +26,7 @@ export class JsonSessionStore implements SessionStore {
       systemPrompt: input.systemPrompt ?? SYSTEM_PROMPT,
       selectedModel: input.selectedModel,
       turns: input.turns ?? [],
+      context: input.context ?? EMPTY_AGENT_CONTEXT,
       usage: input.usage ?? EMPTY_AGENT_USAGE,
     };
 

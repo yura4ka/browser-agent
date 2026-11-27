@@ -33,18 +33,25 @@ export const agentTurnSchema = z.strictObject({
   checkpoint: taskCheckpointSchema.optional(),
 });
 
-export const agentUsageSchema = z.strictObject({
-  cost: z.number().nonnegative(),
+export const agentContextSchema = z.strictObject({
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
   totalTokens: z.number().int().nonnegative(),
 });
 
-export const EMPTY_AGENT_USAGE = {
-  cost: 0,
+export const agentUsageSchema = agentContextSchema.extend({
+  cost: z.number().nonnegative(),
+});
+
+export const EMPTY_AGENT_CONTEXT = {
   inputTokens: 0,
   outputTokens: 0,
   totalTokens: 0,
+} satisfies z.infer<typeof agentContextSchema>;
+
+export const EMPTY_AGENT_USAGE = {
+  ...EMPTY_AGENT_CONTEXT,
+  cost: 0,
 } satisfies z.infer<typeof agentUsageSchema>;
 
 export const agentSessionSchema = z.strictObject({
@@ -57,6 +64,7 @@ export const agentSessionSchema = z.strictObject({
     registrationKey: z.uuid().optional(),
   }),
   turns: z.array(agentTurnSchema),
+  context: agentContextSchema,
   usage: agentUsageSchema.default(EMPTY_AGENT_USAGE),
 });
 

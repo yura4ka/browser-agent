@@ -6,7 +6,11 @@ import z from "zod";
 import type { UserConfig } from "@/core/config";
 import type { AssistantMessage, UserMessage } from "@/core/messages";
 import { Result } from "@/core/Result";
-import { type AgentSession, EMPTY_AGENT_USAGE } from "@/core/session";
+import {
+  type AgentSession,
+  EMPTY_AGENT_CONTEXT,
+  EMPTY_AGENT_USAGE,
+} from "@/core/session";
 import { toolFailure } from "@/core/toolFailure";
 import { LLMProvider } from "@/providers/LLMProvider";
 import { ProviderManager } from "@/providers/ProviderManager";
@@ -100,6 +104,7 @@ function createSession(input: Partial<AgentSession> = {}): AgentSession {
       modelId: "test-model",
     },
     turns: [],
+    context: EMPTY_AGENT_CONTEXT,
     usage: EMPTY_AGENT_USAGE,
     ...input,
   };
@@ -340,10 +345,30 @@ describe("Agent", () => {
     const firstAssistant = assistantMessage("", [toolCall]);
     const finalAssistant = assistantMessage("Done");
     const { providers, requests } = await createProviderManager([
-      [{ type: "message-complete", message: firstAssistant }],
+      [
+        {
+          type: "message-complete",
+          message: firstAssistant,
+          usage: {
+            cost: 0.125,
+            inputTokens: 10,
+            outputTokens: 5,
+            totalTokens: 15,
+          },
+        },
+      ],
       [
         { type: "text-delta", text: "Done" },
-        { type: "message-complete", message: finalAssistant },
+        {
+          type: "message-complete",
+          message: finalAssistant,
+          usage: {
+            cost: 0.25,
+            inputTokens: 20,
+            outputTokens: 2,
+            totalTokens: 22,
+          },
+        },
       ],
     ]);
     const agent = createAgent(providers, toolManager);
@@ -385,6 +410,17 @@ describe("Agent", () => {
       },
       finalAssistant,
     ]);
+    expect(session.context).toEqual({
+      inputTokens: 20,
+      outputTokens: 2,
+      totalTokens: 22,
+    });
+    expect(session.usage).toEqual({
+      cost: 0.375,
+      inputTokens: 30,
+      outputTokens: 7,
+      totalTokens: 37,
+    });
   });
 
   test.each([

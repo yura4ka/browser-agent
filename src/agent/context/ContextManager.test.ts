@@ -4,7 +4,11 @@ import type {
   ToolResultMessage,
   UserMessage,
 } from "@/core/messages";
-import { type AgentTurn, EMPTY_AGENT_USAGE } from "@/core/session";
+import {
+  type AgentTurn,
+  EMPTY_AGENT_CONTEXT,
+  EMPTY_AGENT_USAGE,
+} from "@/core/session";
 import type { TaskCheckpoint } from "@/core/taskCheckpoint";
 import { buildResponsesRequest } from "@/providers/ChatGPTPlan/ChatGPTPlanMessageBuilder";
 import { OpenRouterTransport } from "@/providers/OpenRouter/OpenRouterTransport";
@@ -33,6 +37,7 @@ const session = {
   title: "Test",
   systemPrompt: "Saved instructions",
   selectedModel: { providerId: "test", modelId: "test" },
+  context: EMPTY_AGENT_CONTEXT,
   usage: EMPTY_AGENT_USAGE,
   turns: [],
 };

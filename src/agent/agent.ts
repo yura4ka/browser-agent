@@ -373,11 +373,16 @@ export class Agent {
   }
 
   private addUsage(session: AgentSession, usage: LLMUsage): void {
-    session.usage = {
-      cost: session.usage.cost + (usage?.cost ?? 0),
+    session.context = {
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
       totalTokens: usage.totalTokens,
+    };
+    session.usage = {
+      cost: session.usage.cost + (usage.cost ?? 0),
+      inputTokens: session.usage.inputTokens + usage.inputTokens,
+      outputTokens: session.usage.outputTokens + usage.outputTokens,
+      totalTokens: session.usage.totalTokens + usage.totalTokens,
     };
   }
 

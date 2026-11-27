@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentContextSchema } from "@/core/session";
 
 export const DifficultySchema = z.enum(["easy", "medium", "hard"]);
 export type Difficulty = z.infer<typeof DifficultySchema>;
@@ -158,33 +159,21 @@ export const RunSummarySchema = z.object({
   finishedAt: z.string().datetime().optional(),
   elapsedMs: z.number().int().nonnegative(),
   score: ScoreOutputSchema.optional(),
-  metrics: z
-    .object({
-      toolCallCount: z.number().int().nonnegative().default(0),
-      failedToolCallCount: z.number().int().nonnegative().default(0),
-      navigationAttemptCount: z.number().int().nonnegative().default(0),
-      screenshotCount: z.number().int().nonnegative().default(0),
-      htmlReadCount: z.number().int().nonnegative().default(0),
-      ariaSnapshotCount: z.number().int().nonnegative().default(0),
-      eventCounts: z
-        .record(z.string().min(1), z.number().int().nonnegative())
-        .default({}),
-      toolCallCountsByName: z
-        .record(z.string(), z.number().int().nonnegative())
-        .default({}),
-      inputTokens: z.number().int().nonnegative().optional(),
-      outputTokens: z.number().int().nonnegative().optional(),
-      costUsd: z.number().nonnegative().optional(),
-    })
-    .default({
-      toolCallCount: 0,
-      failedToolCallCount: 0,
-      navigationAttemptCount: 0,
-      screenshotCount: 0,
-      htmlReadCount: 0,
-      ariaSnapshotCount: 0,
-      eventCounts: {},
-      toolCallCountsByName: {},
-    }),
+  metrics: z.object({
+    toolCallCount: z.number().int().nonnegative().default(0),
+    failedToolCallCount: z.number().int().nonnegative().default(0),
+    navigationAttemptCount: z.number().int().nonnegative().default(0),
+    screenshotCount: z.number().int().nonnegative().default(0),
+    htmlReadCount: z.number().int().nonnegative().default(0),
+    ariaSnapshotCount: z.number().int().nonnegative().default(0),
+    eventCounts: z
+      .record(z.string().min(1), z.number().int().nonnegative())
+      .default({}),
+    toolCallCountsByName: z
+      .record(z.string(), z.number().int().nonnegative())
+      .default({}),
+    usage: agentContextSchema.extend({ costUsd: z.number().nonnegative() }),
+    context: agentContextSchema,
+  }),
 });
 export type RunSummary = z.infer<typeof RunSummarySchema>;

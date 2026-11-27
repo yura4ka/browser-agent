@@ -280,6 +280,44 @@ describe("benchmark scoring", () => {
     expect(metrics.eventCounts["tool-call"]).toBe(2);
   });
 
+  test("reports cumulative usage and latest context separately across sessions", () => {
+    const metrics = summarizeMetrics(
+      [],
+      [
+        {
+          usage: {
+            inputTokens: 40,
+            outputTokens: 8,
+            totalTokens: 48,
+            cost: 0.25,
+          },
+          context: { inputTokens: 25, outputTokens: 3, totalTokens: 28 },
+        },
+        {
+          usage: {
+            inputTokens: 15,
+            outputTokens: 2,
+            totalTokens: 17,
+            cost: 0.125,
+          },
+          context: { inputTokens: 10, outputTokens: 1, totalTokens: 11 },
+        },
+      ],
+    );
+
+    expect(metrics.usage).toEqual({
+      inputTokens: 55,
+      outputTokens: 10,
+      totalTokens: 65,
+      costUsd: 0.375,
+    });
+    expect(metrics.context).toEqual({
+      inputTokens: 35,
+      outputTokens: 4,
+      totalTokens: 39,
+    });
+  });
+
   test("rejects malformed score output", () => {
     const parsed = ScoreOutputSchema.safeParse({
       runId: "run",

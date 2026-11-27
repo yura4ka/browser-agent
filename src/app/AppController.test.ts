@@ -3,7 +3,11 @@ import type { AgentEvent } from "@/agent/types";
 import type { ConfigService, UserConfig } from "@/core/config";
 import type { AssistantMessage } from "@/core/messages";
 import { Result } from "@/core/Result";
-import { type AgentSession, EMPTY_AGENT_USAGE } from "@/core/session";
+import {
+  type AgentSession,
+  EMPTY_AGENT_CONTEXT,
+  EMPTY_AGENT_USAGE,
+} from "@/core/session";
 import { SYSTEM_PROMPT } from "@/core/systemPrompt";
 import { CHATGPT_PLAN } from "@/providers/ChatGPTPlan/ChatGPTPlanProvider";
 import { LLMProvider } from "@/providers/LLMProvider";
@@ -87,6 +91,7 @@ class TestSessionStore implements SessionStore {
       systemPrompt: input.systemPrompt ?? "",
       selectedModel: input.selectedModel,
       turns: input.turns ?? [],
+      context: input.context ?? EMPTY_AGENT_CONTEXT,
       usage: input.usage ?? EMPTY_AGENT_USAGE,
     });
     this.sessions.set(session.id, session);
@@ -167,6 +172,7 @@ function createSession(input: Partial<AgentSession> = {}): AgentSession {
     systemPrompt: "System prompt",
     selectedModel: { providerId: "test-provider", modelId: "a-model" },
     turns: [],
+    context: EMPTY_AGENT_CONTEXT,
     usage: EMPTY_AGENT_USAGE,
     ...input,
   };

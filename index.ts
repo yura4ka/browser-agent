@@ -3,7 +3,7 @@ import type { AgentEvent } from "@/agent/types";
 import { AppController } from "@/app/AppController";
 import type { CanonicalMessage, ToolCall } from "@/core/messages";
 import { Result } from "@/core/Result";
-import type { AgentSession, AgentUsage } from "@/core/session";
+import type { AgentSession } from "@/core/session";
 import { CHATGPT_PLAN } from "@/providers/ChatGPTPlan/ChatGPTPlanProvider";
 import type { ModelDescriptor, ProviderDescriptor } from "@/providers/types";
 import {
@@ -731,14 +731,11 @@ async function printSelectedSessionUsage(): Promise<void> {
 }
 
 function printSessionUsage(session: AgentSession): void {
-  writeLine(chalk.dim(`usage: ${formatUsage(session.usage)}`));
-}
-
-function formatUsage(usage: AgentUsage): string {
-  return [
-    `${usage.totalTokens} tokens`,
-    `${formatCost(usage.cost)} spent`,
-  ].join(" | ");
+  writeLine(
+    chalk.dim(
+      `usage: ${session.context.totalTokens} tokens | ${formatCost(session.usage.cost)} spent`,
+    ),
+  );
 }
 
 function formatCost(cost: number): string {
