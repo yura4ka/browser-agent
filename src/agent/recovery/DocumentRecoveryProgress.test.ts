@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { Result } from "@/core/Result";
 import type { BrowserEvidence } from "@/services/browser/evidence";
-import { classifyBrowserCall } from "./browserCalls";
 import { DocumentRecoveryProgress } from "./DocumentRecoveryProgress";
+import { classifyBrowserCall } from "./recoveryCalls";
 import { recoverySignal } from "./recoverySignals";
 
 test("an overview change clears history so a previously seen candidate is novel again", () => {

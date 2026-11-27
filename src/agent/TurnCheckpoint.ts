@@ -9,7 +9,7 @@ import {
   isRecoverySnapshot,
 } from "@/services/browser/evidence";
 import type { ToolResult } from "@/tools/types";
-import { browserTabId, isBrowserMutation } from "./browserCalls";
+import { browserTabId, isBrowserMutation } from "./browserToolCalls";
 
 type Pending = TaskCheckpoint["pending"][number];
 type LinkVisit = NonNullable<TaskCheckpoint["linkVisits"]>[number];
@@ -22,6 +22,7 @@ export function continuationCheckpoint(
 ): TaskCheckpoint | undefined {
   if (request.content.length !== 1 || request.content[0].type !== "text")
     return;
+
   // Only inherit on an unambiguous, stand-alone continuation. Corrections and
   // new constraints always start a new checkpoint.
   if (
@@ -66,6 +67,7 @@ export class TurnCheckpoint {
       result.error instanceof ToolFailure &&
       result.error.kind === "ACTION_UNCERTAIN";
     if (!result.ok && !uncertain) return;
+
     this.activeTab = tabId;
 
     if (evidence && isRecoverySnapshot(evidence)) {
@@ -75,7 +77,28 @@ export class TurnCheckpoint {
 
     const navigation =
       evidence?.purpose === "navigation" ? evidence : undefined;
+
     this.recordPendingAction(tabId, call.toolName, uncertain, navigation);
+  }
+
+  snapshot(): TaskCheckpoint | undefined {
+    if (!this.activeTab && !this.pending.length && !this.facts.length) return;
+
+    const checkpoint = {
+      activeTab: this.activeTab,
+      facts: this.facts,
+      pending: this.pending,
+    };
+
+    for (let i = 0; i < this.linkVisits.length; i++) {
+      const parsed = taskCheckpointSchema.safeParse({
+        ...checkpoint,
+        linkVisits: this.linkVisits.slice(i),
+      });
+      if (parsed.success) return parsed.data;
+    }
+
+    return taskCheckpointSchema.safeParse(checkpoint).data;
   }
 
   private observeDestination(tabId: string, evidence: SnapshotEvidence): void {
@@ -107,6 +130,7 @@ export class TurnCheckpoint {
       action,
       observedBy: "getAriaSnapshot",
     });
+
     if (this.facts.length > 8) this.facts.shift();
 
     if (destination.link && evidence.heading) {
@@ -166,22 +190,5 @@ export class TurnCheckpoint {
 
     this.pending.push(pending);
     if (this.pending.length > 8) this.pending.shift();
-  }
-
-  snapshot(): TaskCheckpoint | undefined {
-    if (!this.activeTab && !this.pending.length && !this.facts.length) return;
-    const checkpoint = {
-      activeTab: this.activeTab,
-      facts: this.facts,
-      pending: this.pending,
-    };
-    for (let i = 0; i < this.linkVisits.length; i++) {
-      const parsed = taskCheckpointSchema.safeParse({
-        ...checkpoint,
-        linkVisits: this.linkVisits.slice(i),
-      });
-      if (parsed.success) return parsed.data;
-    }
-    return taskCheckpointSchema.safeParse(checkpoint).data;
   }
 }

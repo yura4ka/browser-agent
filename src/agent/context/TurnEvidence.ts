@@ -1,4 +1,4 @@
-import type { AssistantMessage, ToolResultMessage } from "@/core/messages";
+import type { ToolResultMessage } from "@/core/messages";
 import { ToolFailure } from "@/core/toolFailure";
 import { clipUtf8 } from "@/services/browser/elementProjection";
 import type {
@@ -8,21 +8,7 @@ import type {
   SourceRead,
 } from "@/services/browser/evidence";
 import type { ToolResult } from "@/tools/types";
-
-export const messageBytes = (value: unknown) =>
-  Buffer.byteLength(JSON.stringify(value));
-
-export function browserData(label: string, data: unknown): AssistantMessage {
-  return {
-    role: "assistant",
-    content: [
-      {
-        type: "text",
-        text: `[${label}]\n${JSON.stringify(data)}\n[End browser data]`,
-      },
-    ],
-  };
-}
+import { browserData, messageBytes } from "./projectedMessages";
 
 const sourceLimit = 1350;
 const totalLimit = 4096;

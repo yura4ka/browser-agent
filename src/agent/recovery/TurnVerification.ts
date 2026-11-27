@@ -5,7 +5,7 @@ import {
   isRecoverySnapshot,
   type ObservationState,
 } from "@/services/browser/evidence";
-import type { RecoveryCall } from "./browserCalls";
+import type { RecoveryCall } from "./recoveryCalls";
 
 type Pending = {
   blockedAt?: string;

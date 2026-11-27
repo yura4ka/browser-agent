@@ -1,5 +1,5 @@
 import { Agent } from "@/agent/agent";
-import { ContextManager } from "@/agent/ContextManager";
+import { ContextManager } from "@/agent/context/ContextManager";
 import type { AgentEvent } from "@/agent/types";
 import { ConfigService, type IConfigService } from "@/core/config";
 import { Result } from "@/core/Result";

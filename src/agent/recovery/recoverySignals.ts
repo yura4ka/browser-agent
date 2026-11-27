@@ -5,7 +5,7 @@ import {
   type ObservationState,
 } from "@/services/browser/evidence";
 import type { ToolResult } from "@/tools/types";
-import type { RecoveryCall } from "./browserCalls";
+import type { RecoveryCall } from "./recoveryCalls";
 
 export function recoverySignal(
   call: RecoveryCall,

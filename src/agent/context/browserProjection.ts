@@ -11,7 +11,7 @@ import {
   isRecoverySnapshot,
   type ObservationState,
 } from "@/services/browser/evidence";
-import { browserTabId, isBrowserMutation } from "./browserCalls";
+import { browserTabId, isBrowserMutation } from "../browserToolCalls";
 import {
   type Batch,
   isBrowserCall,
@@ -19,7 +19,8 @@ import {
   replayableCall,
   uniqueCallIds,
 } from "./contextGroups";
-import { browserData, type TurnEvidence } from "./TurnEvidence";
+import { browserData } from "./projectedMessages";
+import type { TurnEvidence } from "./TurnEvidence";
 
 export const priority = {
   history: 0,
@@ -249,16 +250,20 @@ function appendResultCandidates(
     live.purpose === "screenshot"
       ? result.content.find((part) => part.type === "image")
       : undefined;
+
   const data = result.content.flatMap((part) =>
     part.type === "text" ? [part.text] : [],
   );
+
   if (!image && !data.length) return;
 
   const block = browserData(
     "Current browser data — live at request construction",
     { data },
   );
+
   if (image) block.content.push(image);
+
   candidates.push({
     ...position,
     priority: evidencePriority(live, required, input.activeTab),

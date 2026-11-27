@@ -1,4 +1,4 @@
-import type { RecoveryCall } from "./browserCalls";
+import type { RecoveryCall } from "./recoveryCalls";
 import type { RecoverySignal } from "./recoverySignals";
 
 export type ReadHistory = {

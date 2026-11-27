@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Result } from "@/core/Result";
 import { ToolFailure } from "@/core/toolFailure";
 import type { BrowserEvidence } from "@/services/browser/evidence";
-import { classifyBrowserCall } from "./browserCalls";
+import { classifyBrowserCall } from "./recoveryCalls";
 import { recoverySignal } from "./recoverySignals";
 
 const current = {

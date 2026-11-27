@@ -1,7 +1,7 @@
 import { ToolFailure } from "@/core/toolFailure";
 import type { ToolResult } from "@/tools/types";
-import type { RecoveryCall } from "./browserCalls";
 import { type ReadHistory, sameRoute } from "./DocumentRecoveryProgress";
+import type { RecoveryCall } from "./recoveryCalls";
 import type { RecoverySignal } from "./recoverySignals";
 import type { Episode, TurnLoopRecovery } from "./TurnLoopRecovery";
 

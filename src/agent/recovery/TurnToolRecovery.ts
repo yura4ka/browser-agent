@@ -4,17 +4,17 @@ import { ToolFailure } from "@/core/toolFailure";
 import type { ObservationState } from "@/services/browser/evidence";
 import type { ToolResult } from "@/tools/types";
 import {
-  classifyBrowserCall,
-  type RecoveryCall,
-  recoveryDiagnostic,
-} from "./browserCalls";
-import {
   type DocumentProgress,
   DocumentRecoveryProgress,
   sameRoute,
 } from "./DocumentRecoveryProgress";
 import { NavigationRecovery } from "./NavigationRecovery";
 import { ReadRecovery } from "./ReadRecovery";
+import {
+  classifyBrowserCall,
+  type RecoveryCall,
+  recoveryDiagnostic,
+} from "./recoveryCalls";
 import { type RecoverySignal, recoverySignal } from "./recoverySignals";
 import { type Episode, TurnLoopRecovery } from "./TurnLoopRecovery";
 import { TurnVerification, verificationWarning } from "./TurnVerification";

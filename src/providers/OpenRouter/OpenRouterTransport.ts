@@ -138,7 +138,9 @@ export class OpenRouterTransport extends EventStreamAdapter {
         },
         body: JSON.stringify({
           model: request.modelId,
-          provider: { only: ["modal"] },
+          ...(request.modelId === "google/gemma-4-31b-it"
+            ? { provider: { only: ["venice"] } }
+            : {}),
           messages: request.messages.map((message, index) =>
             this.mapMessage(message, {
               cacheSystemPrompt: this.shouldCacheSystemPrompt(

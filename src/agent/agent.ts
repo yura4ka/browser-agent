@@ -17,10 +17,11 @@ import type { LLMUsage, SelectedModel } from "@/providers/types";
 import type { BrowserService } from "@/services/browser/BrowserService";
 import type { ToolManager } from "@/tools/ToolManager";
 import type { ToolResult } from "@/tools/types";
-import type { ContextInput, ContextManager } from "./ContextManager";
+import type { ContextInput, ContextManager } from "./context/ContextManager";
+import { messageBytes } from "./context/projectedMessages";
+import { TurnEvidence } from "./context/TurnEvidence";
+import { TurnToolRecovery } from "./recovery/TurnToolRecovery";
 import { continuationCheckpoint, TurnCheckpoint } from "./TurnCheckpoint";
-import { messageBytes, TurnEvidence } from "./TurnEvidence";
-import { TurnToolRecovery } from "./TurnToolRecovery";
 import type { AgentDeps, AgentEvent } from "./types";
 
 const DEFAULT_MAX_ITERATIONS = 100;
@@ -119,11 +120,13 @@ export class Agent {
         const failedBeforeRequest =
           Result.isErr(assistantResult) &&
           assistantResult.error.stage === "initial-context";
+
         if (deps.signal?.aborted && !failedBeforeRequest) {
           finish("aborted", "Aborted");
           yield { type: "error", error: "Aborted" };
           return;
         }
+
         if (Result.isErr(assistantResult)) {
           const { message: error } = assistantResult.error;
           finish("failed", error);
@@ -137,7 +140,9 @@ export class Agent {
           finishReason,
           recoverySnapshots,
         } = assistantResult.value;
+
         recovery.startIteration(recoverySnapshots);
+
         if (usage) {
           this.addUsage(deps.session, usage);
         }
@@ -149,6 +154,7 @@ export class Agent {
           const hasContent = assistantMessage.content.some(
             (part) => part.type === "image" || part.text.trim().length > 0,
           );
+
           if (!hasContent) {
             const error = "The provider returned an empty final reply.";
             finish("failed", error, finishReason);
@@ -169,6 +175,7 @@ export class Agent {
           evidence,
           recovery,
         });
+
         if (Result.isErr(toolBatch)) {
           const { message: error } = toolBatch.error;
           finish("failed", error);
@@ -225,6 +232,7 @@ export class Agent {
       Result.isErr(response) &&
       response.error instanceof RequestLimitError &&
       !deps.signal?.aborted;
+
     if (shouldRetry) {
       const tighter = this.context.buildContext(input, "tight");
       if (Result.isErr(tighter)) {
@@ -234,6 +242,7 @@ export class Agent {
       const reducesRequestSize =
         messageBytes(tighter.value.messages) <
         messageBytes(projection.value.messages);
+
       if (reducesRequestSize) {
         recoverySnapshots = tighter.value.recoverySnapshots;
         response = yield* this.streamAssistantMessage(

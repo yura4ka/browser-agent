@@ -17,7 +17,7 @@ import {
   observationArgsSchema,
   screenshotOptionsSchema,
 } from "@/tools/tools/browser/schemas";
-import { isBrowserMutation } from "./browserCalls";
+import { isBrowserMutation } from "../browserToolCalls";
 
 export type Batch = {
   message: UserMessage | AssistantMessage;
@@ -127,6 +127,7 @@ function decodeObjectArgs(args: unknown): object | undefined {
   const value = decoded.value;
   if (value === null || typeof value !== "object" || Array.isArray(value))
     return;
+
   return value;
 }
 
@@ -169,10 +170,13 @@ export function uniqueCallIds(groups: CanonicalMessage[][]): void {
       ),
     ),
   );
+
   const used = new Set<string>();
+
   groups.forEach((group, index) => {
     const message = group[0];
     if (message?.role !== "assistant" || !message.toolCalls?.length) return;
+
     const replacement: AssistantMessage = {
       ...message,
       toolCalls: message.toolCalls.map((call, i) => {
@@ -188,6 +192,7 @@ export function uniqueCallIds(groups: CanonicalMessage[][]): void {
         return { ...call, callId };
       }),
     };
+
     group[0] = replacement;
   });
 }

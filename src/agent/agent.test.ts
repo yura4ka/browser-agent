@@ -23,7 +23,7 @@ import { createBrowserToolManager } from "@/tools/tools/browser";
 import { selectOptionArgsSchema } from "@/tools/tools/browser/schemas";
 import { createTool } from "@/tools/tools/createTool";
 import { Agent } from "./agent";
-import { ContextManager } from "./ContextManager";
+import { ContextManager } from "./context/ContextManager";
 import type { AgentEvent } from "./types";
 
 const config: UserConfig = {

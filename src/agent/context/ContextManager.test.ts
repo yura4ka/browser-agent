@@ -13,7 +13,8 @@ import type {
   ObservationState,
 } from "@/services/browser/evidence";
 import { ContextManager } from "./ContextManager";
-import { browserData, TurnEvidence } from "./TurnEvidence";
+import { browserData } from "./projectedMessages";
+import { TurnEvidence } from "./TurnEvidence";
 
 const active = "tab-aaaaa";
 const other = "tab-bbbbb";
