@@ -1,3 +1,4 @@
+import type { ZodType } from "zod";
 import type {
   AssistantMessage,
   CanonicalMessage,
@@ -30,6 +31,16 @@ const observations = new Set([
   "inspectElement",
   "screenshot",
   "listTabs",
+]);
+
+type TabReplayArgs = { tabId: string; snapshotId?: string; text?: string };
+
+const tabReplaySchemas = new Map<string, ZodType<TabReplayArgs>>([
+  ["getAriaSnapshot", observationArgsSchema],
+  ["findElements", findElementsArgsSchema],
+  ["getTextContent", elementTargetArgsSchema],
+  ["inspectElement", elementTargetArgsSchema],
+  ["screenshot", screenshotOptionsSchema],
 ]);
 
 export function isBrowserCall(name: string) {
@@ -106,55 +117,45 @@ export function isLiveEvidence(
   );
 }
 
+function decodeObjectArgs(args: unknown): object | undefined {
+  const decoded =
+    typeof args === "string"
+      ? Result.wrap((): unknown => JSON.parse(args))
+      : Result.Ok(args);
+  if (Result.isErr(decoded)) return;
+
+  const value = decoded.value;
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return;
+  return value;
+}
+
 export function replayableCall(
   call: ToolCall,
   live?: BrowserEvidence,
 ): ToolCall | undefined {
-  const args =
-    typeof call.args === "string"
-      ? Result.wrap(() => JSON.parse(call.args as string))
-      : Result.Ok(call.args);
-  if (
-    !args.ok ||
-    !args.value ||
-    typeof args.value !== "object" ||
-    Array.isArray(args.value)
-  )
-    return;
-  if (!isBrowserCall(call.toolName)) return call;
-  // Represent the actual parsed arguments, not a synthetic call. The raw JSON
-  // string may contain shadowed properties that dispatch never saw.
-  const replay = { ...call, args: args.value };
-  if (call.toolName === "getNavigationPolicy" || call.toolName === "listTabs") {
-    if (
-      (call.toolName === "getNavigationPolicy" || live?.purpose === "tabs") &&
-      Object.keys(args.value).length === 0
-    )
-      return replay;
-    return;
+  const args = decodeObjectArgs(call.args);
+  if (!args) return;
+
+  const { toolName } = call;
+  if (!isBrowserCall(toolName)) return call;
+
+  // Replay the decoded arguments, not raw JSON with shadowed keys or Zod output.
+  const replay = { ...call, args };
+  if (toolName === "getNavigationPolicy" || toolName === "listTabs") {
+    if (Object.keys(args).length !== 0) return;
+    if (toolName === "listTabs" && live?.purpose !== "tabs") return;
+    return replay;
   }
   if (!live || !("tabId" in live)) return;
 
-  const schema =
-    call.toolName === "getAriaSnapshot"
-      ? observationArgsSchema
-      : call.toolName === "findElements"
-        ? findElementsArgsSchema
-        : call.toolName === "getTextContent" ||
-            call.toolName === "inspectElement"
-          ? elementTargetArgsSchema
-          : call.toolName === "screenshot"
-            ? screenshotOptionsSchema
-            : undefined;
-  const parsed = schema?.safeParse(args.value);
-  if (!parsed?.success || parsed.data.tabId !== live.tabId) return;
-  if (
-    "snapshotId" in parsed.data &&
-    parsed.data.snapshotId !== undefined &&
-    parsed.data.snapshotId !== live.snapshotId
-  )
-    return;
-  if ("text" in parsed.data && parsed.data.text !== undefined) return;
+  const parsed = tabReplaySchemas.get(toolName)?.safeParse(args);
+  if (!parsed?.success) return;
+
+  const { tabId, snapshotId, text } = parsed.data;
+  if (tabId !== live.tabId) return;
+  if (snapshotId !== undefined && snapshotId !== live.snapshotId) return;
+  if (text !== undefined) return;
   return replay;
 }
 
