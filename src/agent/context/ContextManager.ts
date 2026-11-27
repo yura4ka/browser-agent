@@ -12,7 +12,9 @@ import {
 } from "@/services/browser/evidence";
 import type { TurnToolRecovery } from "../recovery/TurnToolRecovery";
 import { type Candidate, priority } from "./browserProjection";
+import { estimatedTokens, inputTokenBudget } from "./contextBudget";
 import { collectPriorContext, projectCurrentTurn } from "./contextCandidates";
+import { uniqueCallIds } from "./contextGroups";
 import { messageBytes } from "./projectedMessages";
 import { prepareRecoveryContext } from "./recoveryContext";
 import type { TurnEvidence } from "./TurnEvidence";
@@ -33,6 +35,9 @@ export type ContextInput = {
   verification?: ReadonlyMap<string, string | undefined>;
   loopRecovery?: TurnToolRecovery["handoff"];
   withheldTools?: ReadonlySet<string>;
+  availableTools?: ReadonlySet<string>;
+  contextLength?: number;
+  toolTokens?: number;
 };
 
 export class ContextManager {
@@ -57,7 +62,8 @@ export class ContextManager {
     const base = [system, input.newMessage];
 
     const limit = this.limits.requestBytes ?? Infinity;
-    if (messageBytes(base) > limit)
+    const tokenLimit = inputTokenBudget(input.contextLength, input.toolTokens);
+    if (messageBytes(base) > limit || estimatedTokens(base) > tokenLimit)
       return Result.fromCanonical(
         "The saved prompt and current request (including attachments) exceed the request size limit.",
       );
@@ -67,8 +73,10 @@ export class ContextManager {
 
     const requestRoom =
       limit - messageBytes([...base, ...guidance, ...requiredStatus]);
+    const tokenRoom =
+      tokenLimit - estimatedTokens([...base, ...guidance, ...requiredStatus]);
 
-    if (requestRoom < 0)
+    if (requestRoom < 0 || tokenRoom < 0)
       return Result.fromCanonical(
         "The request budget cannot fit the required recovery or verification guidance.",
       );
@@ -86,7 +94,11 @@ export class ContextManager {
           )
         : current;
 
-    const selected = this.select(candidates, requestRoom);
+    candidates.sort((a, b) => a.batch - b.batch || a.offset - b.offset);
+    normalizeCallIds(candidates);
+    this.shortenHistory(candidates, requestRoom, tokenRoom);
+
+    const selected = this.select(candidates, requestRoom, tokenRoom);
     if (!selected.ok) return selected;
 
     const { groups, recoverySnapshots } = selected.value;
@@ -108,12 +120,67 @@ export class ContextManager {
     });
   }
 
-  private select(candidates: Candidate[], requestRoom: number) {
+  private shortenHistory(
+    candidates: Candidate[],
+    requestRoom: number,
+    tokenRoom: number,
+  ) {
+    const nativeResults = new Set(
+      candidates.flatMap((candidate) =>
+        candidate.native ? (candidate.results ?? []) : [],
+      ),
+    );
+    const primary = candidates
+      // Screenshots spend only the room left by text; don't compact text for them.
+      .filter(({ imageBytes }) => imageBytes === undefined)
+      .filter(
+        (candidate) =>
+          !candidate.omitIfDelivered ||
+          !nativeResults.has(candidate.omitIfDelivered),
+      )
+      .filter(
+        (candidate) =>
+          candidate.native ||
+          !candidate.results?.some((result) => nativeResults.has(result)),
+      );
+    let bytes = 0;
+    let tokens = 0;
+    let text = 0;
+    for (const candidate of primary) {
+      const size = groupBytes(candidate.messages);
+      bytes += size;
+      tokens += estimatedTokens(candidate.messages);
+      if (candidate.priority !== priority.required) text += size;
+    }
+
+    const textLimit = this.limits.optionalTextBytes ?? Infinity;
+    for (const stage of ["compact", "summary"] as const) {
+      for (const candidate of primary) {
+        if (bytes <= requestRoom && tokens <= tokenRoom && text <= textLimit)
+          return;
+        const replacement = candidate[stage];
+        if (!replacement) continue;
+        const { messages } = candidate;
+        const saved = groupBytes(messages) - groupBytes(replacement);
+        if (saved <= 0) continue;
+        bytes -= saved;
+        text -= saved;
+        tokens -= estimatedTokens(messages) - estimatedTokens(replacement);
+        candidate.messages = replacement;
+      }
+    }
+  }
+
+  private select(
+    candidates: Candidate[],
+    requestRoom: number,
+    tokenRoom: number,
+  ) {
     const recoverySnapshots = new Map<string, string>();
     const groups: Candidate[] = [];
     const delivered = new Set<ToolResultMessage>();
 
-    let textRoom = this.limits.optionalTextBytes ?? 24 * 1024;
+    let textRoom = this.limits.optionalTextBytes ?? Infinity;
     let usedImage = false;
 
     // Spend the budget by priority; emit the chosen groups in transcript order.
@@ -134,9 +201,10 @@ export class ContextManager {
         continue;
       if (results?.some((result) => delivered.has(result))) continue;
 
-      const size = messageBytes(messages) - 1;
+      const size = groupBytes(messages);
+      const tokens = estimatedTokens(messages);
       const required = candidate.priority === priority.required;
-      if (size > requestRoom) {
+      if (size > requestRoom || tokens > tokenRoom) {
         if (required && !candidate.native)
           return Result.fromCanonical(
             "The request budget cannot fit a required fresh browser snapshot.",
@@ -157,6 +225,7 @@ export class ContextManager {
       }
 
       requestRoom -= size;
+      tokenRoom -= tokens;
       groups.push(candidate);
 
       for (const result of results ?? []) delivered.add(result);
@@ -168,5 +237,23 @@ export class ContextManager {
 
     groups.sort((a, b) => a.batch - b.batch || a.offset - b.offset);
     return Result.Ok({ groups, recoverySnapshots });
+  }
+}
+
+function groupBytes(messages: CanonicalMessage[]) {
+  return messageBytes(messages) - 1;
+}
+
+function normalizeCallIds(candidates: Candidate[]) {
+  const native = candidates.filter(({ native }) => native);
+  uniqueCallIds(native.map(({ messages }) => messages));
+  for (const { messages, compact } of native) {
+    if (!compact) continue;
+    compact[0] = messages[0];
+    for (const [i, message] of compact.entries()) {
+      const full = messages[i];
+      if (message.role === "tool" && full.role === "tool")
+        compact[i] = { ...message, toolCallId: full.toolCallId };
+    }
   }
 }

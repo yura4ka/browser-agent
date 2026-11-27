@@ -8,6 +8,7 @@ import { type AgentTurn, EMPTY_AGENT_USAGE } from "@/core/session";
 import type { TaskCheckpoint } from "@/core/taskCheckpoint";
 import { buildResponsesRequest } from "@/providers/ChatGPTPlan/ChatGPTPlanMessageBuilder";
 import { OpenRouterTransport } from "@/providers/OpenRouter/OpenRouterTransport";
+import type { ChatRequest } from "@/providers/types";
 import type {
   BrowserEvidence,
   ObservationState,
@@ -63,7 +64,7 @@ function batch(...results: ToolResultMessage[]): CanonicalMessage[] {
           tabId: active,
           snapshotId: "private-snapshot",
           ref: "private-ref",
-          text: "private-value",
+          text: "Bearer private-value",
         },
       })),
     },
@@ -474,6 +475,12 @@ test("serializes safe native pairs and projects unsafe mixed batches as data on 
   const safeSnapshot = safe(
     "getAriaSnapshot",
     "Native snapshot",
+    `{"tabId":"${active}"}`,
+    snapshot(active, "new", 2),
+  );
+  const ambiguousSnapshot = safe(
+    "getAriaSnapshot",
+    "Ambiguous snapshot",
     `{"tabId":"shadowed-private-arg","tabId":"${active}"}`,
     snapshot(active, "new", 2),
   );
@@ -500,6 +507,7 @@ test("serializes safe native pairs and projects unsafe mixed batches as data on 
     turnMessages: [
       message,
       ...batch(past),
+      ...ambiguousSnapshot,
       ...safeSnapshot,
       ...batch(stale, fresh, action, error, image, large),
       ...safeSearch,
@@ -532,28 +540,7 @@ test("serializes safe native pairs and projects unsafe mixed batches as data on 
     ]),
   );
 
-  const originalFetch = globalThis.fetch;
-  let submitted = "";
-  globalThis.fetch = (async (_url, init) => {
-    submitted = String(init?.body);
-    return new Response("data: [DONE]\n\n");
-  }) as typeof fetch;
-  try {
-    for await (const _ of new OpenRouterTransport().streamChat(request, {
-      config: {
-        env: { OPENROUTER_API_KEY: "fixture" },
-        preferences: {
-          allowedUrls: [],
-          autoAllowAllTabs: false,
-          promptCaching: { enabled: false, minCharacters: 0 },
-        },
-      },
-    })) {
-      /* Consume the fixture stream. */
-    }
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  const submitted = await openRouterBody(request);
   const wire = JSON.parse(submitted).messages;
   for (const [i, id] of ids.entries()) {
     const assistant = wire.findIndex(
@@ -592,4 +579,397 @@ test("serializes safe native pairs and projects unsafe mixed batches as data on 
       expect(encoded).not.toContain(removed);
     }
   }
+});
+
+async function openRouterBody(request: ChatRequest) {
+  const originalFetch = globalThis.fetch;
+  let submitted = "";
+  globalThis.fetch = (async (_url, init) => {
+    submitted = String(init?.body);
+    return new Response("data: [DONE]\n\n");
+  }) as typeof fetch;
+  try {
+    for await (const _ of new OpenRouterTransport().streamChat(request, {
+      config: {
+        env: { OPENROUTER_API_KEY: "fixture" },
+        preferences: {
+          allowedUrls: [],
+          autoAllowAllTabs: false,
+          promptCaching: { enabled: false, minCharacters: 0 },
+        },
+      },
+    })) {
+      /* Consume the fixture stream. */
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  return submitted;
+}
+
+function exchange(
+  item: ToolResultMessage,
+  args: object | string,
+): CanonicalMessage[] {
+  return [
+    {
+      role: "assistant",
+      content: [],
+      toolCalls: [{ callId: item.toolCallId, toolName: item.toolName, args }],
+    },
+    item,
+  ];
+}
+
+test("post-open and post-click OpenRouter payloads verify navigation without replaying a private URL", async () => {
+  const url = "https://private.test/?token=private-token";
+  const opened = result("open-call", "newTab", `Opened ${url}`);
+  const observed = result(
+    "view-call",
+    "getAriaSnapshot",
+    [
+      JSON.stringify({ tabId: active, snapshotId: "expired-snapshot" }),
+      JSON.stringify({
+        role: "link",
+        ref: "expired-ref",
+        name: "Open operations brief",
+      }),
+      JSON.stringify({ role: "paragraph", text: "Password: should-not-leak" }),
+    ].join("\n"),
+  );
+  const clicked = result("click-call", "click", "Clicked expired-ref");
+  const open = exchange(opened, { url });
+  const view = exchange(observed, { tabId: active });
+  const click = exchange(clicked, {
+    tabId: active,
+    snapshotId: "expired-snapshot",
+    ref: "expired-ref",
+  });
+  const store = new TurnEvidence();
+  for (const item of [opened, clicked])
+    store.ingest(item, {
+      purpose: "navigation",
+      revision: 1,
+      tabId: active,
+      destination: url,
+    });
+  store.ingest(observed, snapshot(active, "expired-snapshot", 2));
+  for (const [item, turnMessages, condition] of [
+    [opened, open, "observe-requested-destination"],
+    [clicked, [...open, ...view, ...click], "observe-click-destination"],
+  ] as const) {
+    const action = item === opened ? "newTab" : "click";
+    const projected = new ContextManager().buildContext({
+      session,
+      newMessage: message,
+      turnMessages: [message, ...turnMessages],
+      evidence: store,
+      lookup: (tabId) => (tabId === active ? { revision: 3 } : undefined),
+      checkpoint: {
+        facts: [],
+        pending: [{ action, condition, outcome: "executed", tabId: active }],
+      },
+    });
+    if (!projected.ok) throw projected.error;
+    const body = await openRouterBody({
+      modelId: "fixture",
+      tools: [],
+      messages: projected.value.messages,
+    });
+    const wire = JSON.parse(body).messages;
+    expect(body).toContain("fresh getAriaSnapshot");
+    for (const secret of ["private-token", "should-not-leak"])
+      expect(body).not.toContain(secret);
+    expect(body).not.toContain("open-call");
+    if (item === clicked) {
+      expect(wire.at(-2)).toMatchObject({
+        role: "assistant",
+        tool_calls: [
+          {
+            id: item.toolCallId,
+            function: {
+              name: action,
+              arguments: JSON.stringify({
+                tabId: active,
+                snapshotId: "expired-snapshot",
+                ref: "expired-ref",
+              }),
+            },
+          },
+        ],
+      });
+      expect(wire.at(-1)).toMatchObject({
+        role: "tool",
+        tool_call_id: item.toolCallId,
+      });
+      expect(body).toContain("Open operations brief");
+    }
+  }
+});
+
+test("keeps dozens of chronological pairs across turns when they fit the model budget", () => {
+  const histories = Array.from({ length: 48 }, (_, i) =>
+    exchange(result(`call-${i % 24}`, "getTextContent", `Fact ${i}`), {
+      tabId: active,
+      snapshotId: "old",
+      ref: "old-ref",
+      mode: "section",
+    }),
+  );
+  const prior: AgentTurn = {
+    startTime: "",
+    endTime: "",
+    status: "completed",
+    provider: { id: "fixture", displayName: "Fixture" },
+    model: { id: "fixture", displayName: "Fixture" },
+    messages: [message, ...histories.slice(0, 24).flat()],
+  };
+  const projected = new ContextManager().buildContext({
+    session: { ...session, turns: [prior] },
+    newMessage: message,
+    turnMessages: [message, ...histories.slice(24).flat()],
+    evidence: new TurnEvidence(),
+    lookup: () => ({ revision: 2 }),
+    contextLength: 64_000,
+  });
+  if (!projected.ok) throw projected.error;
+  const ids = new Set<string>();
+  let index = 0;
+  for (const [i, current] of projected.value.messages.entries()) {
+    if (current.role !== "tool") continue;
+    expect(projected.value.messages[i - 1]).toMatchObject({
+      role: "assistant",
+      toolCalls: [
+        {
+          callId: current.toolCallId,
+          args: { tabId: active, mode: "section" },
+        },
+      ],
+    });
+    const part = current.content[0];
+    expect(part.type === "text" && part.text).toContain(
+      `not current verification or an actionable target.\nFact ${index++}`,
+    );
+    ids.add(current.toolCallId);
+  }
+  expect(index).toBe(48);
+  expect(ids.size).toBe(48);
+});
+
+test("shortens older results before dropping pairs and retains newer results intact", () => {
+  const reads = ["oldest", "middle", "newest"].map((id) =>
+    exchange(
+      result(id, "getTextContent", `${id} ${"word ".repeat(180)}${id}-tail`),
+      { tabId: active, snapshotId: "old", ref: "old-ref" },
+    ),
+  );
+  const input = {
+    session,
+    newMessage: message,
+    turnMessages: [message, ...reads.flat()],
+    evidence: new TurnEvidence(),
+    lookup: () => ({ revision: 2 }),
+  };
+  const shortened = new ContextManager({ requestBytes: 3800 }).buildContext(
+    input,
+  );
+  const pruned = new ContextManager({ requestBytes: 1600 }).buildContext(input);
+  if (!shortened.ok) throw shortened.error;
+  if (!pruned.ok) throw pruned.error;
+  const encoded = JSON.stringify(shortened.value.messages);
+  expect(encoded).toContain("Historical result shortened");
+  expect(encoded).not.toContain("oldest-tail");
+  expect(encoded).toContain("newest-tail");
+  expect(
+    shortened.value.messages.filter(({ role }) => role === "tool"),
+  ).toHaveLength(3);
+  expect(
+    pruned.value.messages
+      .filter(({ role }) => role === "tool")
+      .flatMap((item) => (item.role === "tool" ? [item.toolCallId] : [])),
+  ).toEqual(["newest"]);
+
+  const manager = new ContextManager();
+  const roomyModel = manager.buildContext({ ...input, contextLength: 64_000 });
+  const smallModel = manager.buildContext({
+    ...input,
+    contextLength: 6000,
+    toolTokens: 1400,
+  });
+  if (!roomyModel.ok) throw roomyModel.error;
+  if (!smallModel.ok) throw smallModel.error;
+  expect(
+    roomyModel.value.messages.filter(({ role }) => role === "tool"),
+  ).toHaveLength(3);
+  expect(
+    smallModel.value.messages.filter(({ role }) => role === "tool").length,
+  ).toBeLessThan(3);
+  expect(JSON.stringify(smallModel.value.messages)).toContain("newest-tail");
+});
+
+test("OpenRouter preserves exact write calls and readbacks alongside a genuine invalid fill", async () => {
+  const target = { tabId: active, snapshotId: "superseded", ref: "field" };
+  const hint = "Provide the required fields: snapshotId, ref, text.";
+  const fills = [
+    {
+      item: {
+        ...result(
+          "write",
+          "fillText",
+          "Current value: Avery Stone\nMatches requested text: true",
+        ),
+        fillTextField: "plain" as const,
+      },
+      args: `{ "text": "Avery Stone", "ref": "field", "snapshotId": "superseded", "tabId": "${active}" }`,
+    },
+    {
+      item: {
+        ...result(
+          "invalid",
+          "fillText",
+          `INVALID_ARGS: fillText (${hint})`,
+          false,
+        ),
+        validationHint: hint,
+      },
+      args: JSON.stringify({ tabId: active }),
+    },
+  ];
+  const writes = [
+    ...fills,
+    {
+      item: result("uncheck", "setChecked", "Current checked state: false"),
+      args: JSON.stringify({ ...target, checked: false }),
+    },
+    ...[{ label: "North" }, { value: "south" }, { index: 0 }].map(
+      (selector, i) => ({
+        item: result(
+          `select-${i}`,
+          "selectOption",
+          JSON.stringify({
+            selectedOptions:
+              i === 2 ? [] : [{ label: "North", value: "north" }],
+            truncated: i === 0,
+          }),
+        ),
+        args: JSON.stringify({ ...target, ...selector }),
+      }),
+    ),
+  ];
+  const prior: AgentTurn = {
+    startTime: "",
+    endTime: "",
+    status: "completed",
+    provider: { id: "fixture", displayName: "Fixture" },
+    model: { id: "fixture", displayName: "Fixture" },
+    messages: [
+      message,
+      ...fills.flatMap(({ item, args }) => exchange(item, args)),
+    ],
+  };
+  const projected = new ContextManager().buildContext({
+    session: { ...session, turns: [prior] },
+    newMessage: message,
+    turnMessages: [
+      message,
+      ...writes
+        .slice(fills.length)
+        .flatMap(({ item, args }) => exchange(item, args)),
+    ],
+    evidence: new TurnEvidence(),
+    lookup: () => ({ revision: 2, snapshotId: "current" }),
+  });
+  if (!projected.ok) throw projected.error;
+  const body = await openRouterBody({
+    modelId: "fixture",
+    tools: [],
+    messages: projected.value.messages,
+  });
+  const wire = JSON.parse(body).messages;
+  expect(
+    wire
+      .filter((item: { role: string }) => item.role === "tool")
+      .map((item: { tool_call_id: string }) => item.tool_call_id),
+  ).toEqual(writes.map(({ item }) => item.toolCallId));
+  for (const { item, args } of writes) {
+    const index = wire.findIndex(
+      (entry: { tool_call_id?: string }) =>
+        entry.tool_call_id === item.toolCallId,
+    );
+    expect(wire[index - 1].tool_calls).toEqual([
+      {
+        id: item.toolCallId,
+        type: "function",
+        function: { name: item.toolName, arguments: args },
+      },
+    ]);
+    const text = wire[index].content
+      .map((part: { text: string }) => part.text)
+      .join("\n");
+    if (!item.success) {
+      expect(text).toContain("INVALID_ARGS: fillText (not executed)");
+      expect(text).toContain(hint);
+      continue;
+    }
+    expect(text).toContain("at the time of the write");
+    expect(text).toContain("Historical target arguments are not actionable");
+    expect(text).toContain(
+      item.content[0].type === "text" ? item.content[0].text : "",
+    );
+  }
+});
+
+test("OpenRouter omits password pairs and keeps safe siblings and the measured match", async () => {
+  const secret = "offline-password-fixture";
+  const target = { tabId: active, snapshotId: "snapshot", ref: "field" };
+  const password: ToolResultMessage = {
+    ...result(
+      "password-write",
+      "fillText",
+      "Current value: <password hidden>\nMatches requested text: false",
+    ),
+    fillTextField: "password",
+  };
+  const checked = result(
+    "safe-sibling",
+    "setChecked",
+    "Current checked state: false",
+  );
+  const projected = project(
+    [
+      message,
+      {
+        role: "assistant",
+        content: [],
+        toolCalls: [
+          {
+            callId: password.toolCallId,
+            toolName: password.toolName,
+            args: { ...target, text: secret },
+          },
+          {
+            callId: checked.toolCallId,
+            toolName: checked.toolName,
+            args: { ...target, checked: false },
+          },
+        ],
+      },
+      password,
+      checked,
+    ],
+    new Map(),
+    new Map([[active, { revision: 1 }]]),
+  );
+  if (!projected.ok) throw projected.error;
+  const body = await openRouterBody({
+    modelId: "fixture",
+    tools: [],
+    messages: projected.value.messages,
+  });
+  expect(body).not.toContain(secret);
+  expect(body).not.toContain(password.toolCallId);
+  expect(body).toContain("Current value: [withheld — password field]");
+  expect(body).toContain("Matches requested text: false");
+  expect(body).toContain("Current checked state: false");
+  expect(body).toContain(checked.toolCallId);
 });

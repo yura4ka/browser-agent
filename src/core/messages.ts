@@ -43,6 +43,9 @@ const toolResultMessageSchema = z.strictObject({
   toolName: z.string(),
   success: z.boolean(),
   content: z.array(messagePartSchema),
+  // Persist replay policy separately from the human-readable result.
+  fillTextField: z.enum(["plain", "password"]).optional(),
+  validationHint: z.string().optional(),
 });
 
 export const canonicalMessageSchema = z.discriminatedUnion("role", [

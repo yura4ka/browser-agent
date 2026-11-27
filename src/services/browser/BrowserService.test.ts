@@ -1188,7 +1188,11 @@ describe("browser ref contract", () => {
         ref: view.byName(name),
       });
       const manager = createBrowserToolManager();
-      const execute = async (toolName: string, args: unknown) => {
+      const execute = async (
+        toolName: string,
+        args: unknown,
+        fillTextField?: "plain" | "password",
+      ) => {
         const [output] = value(
           await manager.execute(
             { browser, session: first },
@@ -1197,20 +1201,29 @@ describe("browser ref contract", () => {
         );
         if (output?.type !== "text")
           throw new Error("Expected text tool output");
+        if (fillTextField) expect(output.fillTextField).toBe(fillTextField);
         return output.content;
       };
 
       expect(
-        await execute("fillText", { ...target("Contact"), text: "Riley Chen" }),
+        await execute(
+          "fillText",
+          { ...target("Contact"), text: "Riley Chen" },
+          "plain",
+        ),
       ).toBe("Current value: RILEY CHEN\nMatches requested text: false");
       expect(
         JSON.parse(await execute("inspectElement", target("Contact"))),
       ).toMatchObject({ value: "RILEY CHEN" });
       expect(
-        await execute("fillText", {
-          ...target("Password"),
-          text: "updated-secret",
-        }),
+        await execute(
+          "fillText",
+          {
+            ...target("Password"),
+            text: "updated-secret",
+          },
+          "password",
+        ),
       ).toBe("Current value: <password hidden>\nMatches requested text: true");
       const password = await execute("inspectElement", target("Password"));
       expect(JSON.parse(password)).toMatchObject({

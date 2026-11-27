@@ -43,6 +43,18 @@ export function prepareRecoveryContext(input: ContextInput) {
   );
 
   const requiredStatus: CanonicalMessage[] = [];
+  const destinations = new Set(
+    input.checkpoint?.pending
+      .filter(({ condition, tabId }) => condition && input.lookup(tabId))
+      .map(({ tabId }) => tabId),
+  );
+
+  for (const tabId of destinations) {
+    requiredStatus.push({
+      role: "system",
+      content: `A destination still needs observation. Take a fresh getAriaSnapshot(${JSON.stringify({ tabId })}) to verify it.`,
+    });
+  }
 
   if (pending?.length) {
     requiredStatus.push(

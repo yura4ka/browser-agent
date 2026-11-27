@@ -23,12 +23,12 @@ test("rejects malformed or non-object arguments before checking the tool", () =>
   }
 
   const other = call("otherTool", '{"value":1}');
-  expect(replayableCall(other)).toBe(other);
+  expect(replayableCall(other)).toBeUndefined();
 });
 
 test("replays navigation policy and tab listing only with empty arguments", () => {
   expect(replayableCall(call("getNavigationPolicy", "{}"))).toEqual(
-    call("getNavigationPolicy", {}),
+    call("getNavigationPolicy", "{}"),
   );
   expect(
     replayableCall(call("getNavigationPolicy", { unexpected: true })),
@@ -57,28 +57,30 @@ test("tab-scoped replay requires matching evidence and accepts an omitted snapsh
   }
 });
 
-test("replays decoded arguments and preserves the existing text read schema", () => {
+test("rejects ambiguous JSON and preserves original valid arguments", () => {
   const read = call(
     "getTextContent",
     '{"tabId":"shadowed","tabId":"tab-1","snapshotId":"snapshot-1","ref":"ref-1"}',
   );
-  expect(replayableCall(read, live)).toEqual(call("getTextContent", target));
+  expect(replayableCall(read, live)).toBeUndefined();
+  const original = call("getTextContent", ` ${JSON.stringify(target)} `);
+  expect(replayableCall(original, live)).toBe(original);
   expect(
     replayableCall(
       call("getTextContent", { ...target, mode: "section" }),
       live,
     ),
-  ).toBeUndefined();
+  ).toEqual(call("getTextContent", { ...target, mode: "section" }));
 });
 
-test("replays role-only searches but not literal text searches or browser mutations", () => {
+test("replays searches with their literal text intact", () => {
   const search = { tabId: target.tabId, role: "button" };
   expect(replayableCall(call("findElements", search), live)).toEqual(
     call("findElements", search),
   );
   expect(
     replayableCall(call("findElements", { ...search, text: "Submit" }), live),
-  ).toBeUndefined();
+  ).toEqual(call("findElements", { ...search, text: "Submit" }));
   expect(replayableCall(call("click", target), live)).toBeUndefined();
   expect(replayableCall(call("newTab", {}), live)).toBeUndefined();
 });

@@ -12,11 +12,12 @@ import type {
   SessionContext,
 } from "@/core/session";
 import type { TaskCheckpoint } from "@/core/taskCheckpoint";
+import { ToolFailure } from "@/core/toolFailure";
 import type { ProviderManager } from "@/providers/ProviderManager";
 import type { LLMUsage, SelectedModel } from "@/providers/types";
 import type { BrowserService } from "@/services/browser/BrowserService";
 import type { ToolManager } from "@/tools/ToolManager";
-import type { ToolResult } from "@/tools/types";
+import type { ToolDefinition, ToolResult } from "@/tools/types";
 import type { ContextInput, ContextManager } from "./context/ContextManager";
 import { messageBytes } from "./context/projectedMessages";
 import { TurnEvidence } from "./context/TurnEvidence";
@@ -213,7 +214,14 @@ export class Agent {
       AssistantRequestFailure
     >
   > {
-    const projection = this.context.buildContext(input);
+    const tools = this.tools.getTools();
+    const contextInput = {
+      ...input,
+      contextLength: selected.model.contextLength,
+      toolTokens: tools.length ? Math.ceil(messageBytes(tools) / 2) : 0,
+      availableTools: new Set(tools.map(({ name }) => name)),
+    };
+    const projection = this.context.buildContext(contextInput);
     if (Result.isErr(projection)) {
       return Result.Err({
         stage: "initial-context",
@@ -226,6 +234,7 @@ export class Agent {
       selected,
       deps,
       projection.value.messages,
+      tools,
     );
 
     const shouldRetry =
@@ -234,7 +243,7 @@ export class Agent {
       !deps.signal?.aborted;
 
     if (shouldRetry) {
-      const tighter = this.context.buildContext(input, "tight");
+      const tighter = this.context.buildContext(contextInput, "tight");
       if (Result.isErr(tighter)) {
         return Result.Err({ stage: "request", message: tighter.error.message });
       }
@@ -249,6 +258,7 @@ export class Agent {
           selected,
           deps,
           tighter.value.messages,
+          tools,
         );
       }
     }
@@ -312,6 +322,7 @@ export class Agent {
     selected: SelectedModel,
     deps: AgentDeps,
     messages: CanonicalMessage[],
+    tools: ToolDefinition[],
   ): AsyncGenerator<
     AgentEvent,
     Result<AssistantResponse, CanonicalError | RequestLimitError>,
@@ -322,7 +333,7 @@ export class Agent {
       {
         modelId: selected.model.id,
         messages,
-        tools: this.tools.getTools(),
+        tools,
         sessionId: deps.session.id,
       },
       { config: deps.config, registrationKey: selected.registrationKey },
@@ -410,14 +421,24 @@ export class Agent {
         toolName: toolCall.toolName,
         success: false,
         content: [{ type: "text", text: this.formatToolError(result.error) }],
+        ...(result.error instanceof ToolFailure &&
+        result.error.kind === "INVALID_ARGS"
+          ? { validationHint: result.error.hint }
+          : {}),
       };
     }
 
+    const readback = result.value[0];
+    const fillTextField =
+      toolCall.toolName === "fillText" && readback?.type === "text"
+        ? readback.fillTextField
+        : undefined;
     return {
       role: "tool",
       toolCallId: toolCall.callId,
       toolName: toolCall.toolName,
       success: true,
+      ...(fillTextField && { fillTextField }),
       content: result.value.map((t) =>
         t.type === "text"
           ? { type: "text", text: t.content }

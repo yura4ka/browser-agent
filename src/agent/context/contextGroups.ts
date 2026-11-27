@@ -16,6 +16,7 @@ import {
   findElementsArgsSchema,
   observationArgsSchema,
   screenshotOptionsSchema,
+  textReadArgsSchema,
 } from "@/tools/tools/browser/schemas";
 import { isBrowserMutation } from "../browserToolCalls";
 
@@ -33,12 +34,15 @@ const observations = new Set([
   "listTabs",
 ]);
 
-type TabReplayArgs = { tabId: string; snapshotId?: string; text?: string };
+type TabReplayArgs = {
+  tabId: string;
+  snapshotId?: string;
+};
 
 const tabReplaySchemas = new Map<string, ZodType<TabReplayArgs>>([
   ["getAriaSnapshot", observationArgsSchema],
   ["findElements", findElementsArgsSchema],
-  ["getTextContent", elementTargetArgsSchema],
+  ["getTextContent", textReadArgsSchema],
   ["inspectElement", elementTargetArgsSchema],
   ["screenshot", screenshotOptionsSchema],
 ]);
@@ -117,7 +121,9 @@ export function isLiveEvidence(
   );
 }
 
-function decodeObjectArgs(args: unknown): object | undefined {
+export function decodeObjectArgs(
+  args: unknown,
+): Record<string, unknown> | undefined {
   const decoded =
     typeof args === "string"
       ? Result.wrap((): unknown => JSON.parse(args))
@@ -128,7 +134,15 @@ function decodeObjectArgs(args: unknown): object | undefined {
   if (value === null || typeof value !== "object" || Array.isArray(value))
     return;
 
-  return value;
+  if (typeof args === "string") {
+    // Duplicate keys are ambiguous across consumers. Reject rather than normalize.
+    const keys = /"(?:[^"\\]|\\.)*"\s*(:)?/g;
+    const countKeys = (json: string) =>
+      Array.from(json.matchAll(keys)).filter((match) => match[1]).length;
+    if (countKeys(args) !== countKeys(JSON.stringify(value))) return;
+  }
+
+  return value as Record<string, unknown>;
 }
 
 export function replayableCall(
@@ -139,25 +153,30 @@ export function replayableCall(
   if (!args) return;
 
   const { toolName } = call;
-  if (!isBrowserCall(toolName)) return call;
+  if (!isBrowserCall(toolName)) return;
 
-  // Replay the decoded arguments, not raw JSON with shadowed keys or Zod output.
-  const replay = { ...call, args };
   if (toolName === "getNavigationPolicy" || toolName === "listTabs") {
     if (Object.keys(args).length !== 0) return;
     if (toolName === "listTabs" && live?.purpose !== "tabs") return;
-    return replay;
+    return call;
   }
   if (!live || !("tabId" in live)) return;
 
   const parsed = tabReplaySchemas.get(toolName)?.safeParse(args);
   if (!parsed?.success) return;
 
-  const { tabId, snapshotId, text } = parsed.data;
+  const { tabId, snapshotId } = parsed.data;
   if (tabId !== live.tabId) return;
   if (snapshotId !== undefined && snapshotId !== live.snapshotId) return;
-  if (text !== undefined) return;
-  return replay;
+  return call;
+}
+
+export function historicalReadCall(call: ToolCall, tabId: string | undefined) {
+  const args = decodeObjectArgs(call.args);
+  if (!args || !tabId) return;
+  const parsed = tabReplaySchemas.get(call.toolName)?.safeParse(args);
+  if (!parsed?.success || parsed.data.tabId !== tabId) return;
+  return call;
 }
 
 export function uniqueCallIds(groups: CanonicalMessage[][]): void {

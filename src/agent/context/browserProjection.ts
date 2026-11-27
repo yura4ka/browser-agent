@@ -13,17 +13,20 @@ import {
 } from "@/services/browser/evidence";
 import { browserTabId, isBrowserMutation } from "../browserToolCalls";
 import {
-  type Batch,
-  isBrowserCall,
-  isLiveEvidence,
-  replayableCall,
-  uniqueCallIds,
-} from "./contextGroups";
+  evidenceTab,
+  failureDetails,
+  isWriteReadback,
+  replayBrowserExchange,
+  safeBrowserText,
+  safeReplayCall,
+  withheldFillReadback,
+} from "./browserReplay";
+import { type Batch, isBrowserCall, isLiveEvidence } from "./contextGroups";
 import { browserData } from "./projectedMessages";
 import type { TurnEvidence } from "./TurnEvidence";
 
 export const priority = {
-  history: 0,
+  history: 1,
   outcome: 1,
   otherTab: 2,
   historical: 3,
@@ -37,6 +40,8 @@ export type Candidate = {
   offset: number;
   priority: number;
   messages: CanonicalMessage[];
+  compact?: CanonicalMessage[];
+  summary?: CanonicalMessage[];
   results?: ToolResultMessage[];
   snapshots?: BrowserEvidence[];
   omitIfDelivered?: ToolResultMessage;
@@ -51,8 +56,11 @@ type Input = {
   required: (evidence: BrowserEvidence) => boolean;
   activeTab?: string;
   linkVisits?: TaskCheckpoint["linkVisits"];
+  pending?: TaskCheckpoint["pending"];
   withheldTools?: ReadonlySet<string>;
+  availableTools?: ReadonlySet<string>;
   tight: boolean;
+  firstBatch?: number;
 };
 
 type Position = Pick<Candidate, "batch" | "offset">;
@@ -67,7 +75,6 @@ type Entry = {
 
 type PreparedBatch = {
   message: AssistantMessage;
-  results: ToolResultMessage[];
   entries: Entry[];
   latestBatch: boolean;
   hasRequiredSnapshot: boolean;
@@ -78,43 +85,58 @@ export function projectBrowserBatches(
   input: Input,
 ): Candidate[] {
   const candidates: Candidate[] = [];
-  const native: CanonicalMessage[][] = [];
   const positions = new Map<ToolResultMessage, Position>();
+  const historical = new Map(
+    input.tight
+      ? []
+      : input.evidence
+          .project(input.lookup)
+          .map(({ result, message }) => [result, message] as const),
+  );
 
-  for (const [batch, { message, results }] of batches.entries()) {
+  for (const [index, { message, results }] of batches.entries()) {
+    const batch = (input.firstBatch ?? 0) + index;
     if (message.role !== "assistant") continue;
     const { toolCalls } = message;
     if (!toolCalls?.length) continue;
 
-    const latestBatch = batch === batches.length - 1;
+    const latestBatch = batch >= 0 && index === batches.length - 1;
     const entries = results.map((result, i) =>
       prepareEntry(toolCalls[i], result, latestBatch, input),
     );
     const hasRequiredSnapshot = entries.some(({ required }) => required);
-    if (input.tight && !hasRequiredSnapshot) continue;
+    const pendingDestination =
+      latestBatch &&
+      entries.some(({ call, result }) => {
+        const tabId =
+          evidenceTab(input.evidence.live.get(result)) ?? browserTabId(call);
+        return (
+          !!tabId &&
+          result.success &&
+          needsDestinationObservation(call.toolName, tabId, latestBatch, input)
+        );
+      });
+    if (input.tight && !hasRequiredSnapshot && !pendingDestination) continue;
 
     const replay = buildNativeCandidate(
       batch,
-      { message, results, entries, latestBatch, hasRequiredSnapshot },
+      { message, entries, latestBatch, hasRequiredSnapshot },
       input,
+      historical,
     );
-    if (replay) {
-      candidates.push(replay);
-      native.push(replay.messages);
-    }
+    if (replay) candidates.push(replay);
 
     for (const [i, entry] of entries.entries()) {
       const position = { batch, offset: i * 3 + 1 };
       positions.set(entry.result, position);
-      if (input.tight && !entry.required) continue;
+      if (input.tight && !entry.required && !pendingDestination) continue;
 
       appendResultCandidates(candidates, entry, position, input);
     }
   }
 
-  if (!input.tight) appendHistoricalCandidates(candidates, positions, input);
+  appendHistoricalCandidates(candidates, positions, historical);
 
-  uniqueCallIds(native);
   return candidates;
 }
 
@@ -169,68 +191,180 @@ function evidencePriority(
 
 function buildNativeCandidate(
   batch: number,
-  {
-    message,
-    results,
-    entries,
-    latestBatch,
-    hasRequiredSnapshot,
-  }: PreparedBatch,
+  { message, entries, latestBatch, hasRequiredSnapshot }: PreparedBatch,
   input: Input,
+  historical: ReadonlyMap<ToolResultMessage, AssistantMessage>,
 ): Candidate | undefined {
   const allResultsRequired = entries.every(({ required }) => required);
   if (hasRequiredSnapshot && !allResultsRequired) return;
 
   const calls: ToolCall[] = [];
-  for (const { call, result, live } of entries) {
-    const expiredPolicy =
-      !latestBatch && call.toolName === "getNavigationPolicy";
-    if (
-      !result.success ||
-      input.withheldTools?.has(call.toolName) ||
-      expiredPolicy
-    )
-      return;
+  const projected: ToolResultMessage[] = [];
+  const retained: Entry[] = [];
+  for (const entry of entries) {
+    const { call, result, live } = entry;
+    if (input.withheldTools?.has(call.toolName)) continue;
+    if (!isBrowserCall(call.toolName)) {
+      if (
+        !input.availableTools?.has(call.toolName) ||
+        !safeReplayCall(call, result)
+      )
+        continue;
+      const diagnostic = result.success
+        ? undefined
+        : failureDetails(result, input.evidence.failures.get(result));
+      calls.push(call);
+      projected.push({
+        ...result,
+        content: diagnostic
+          ? [
+              {
+                type: "text",
+                text: [diagnostic.status, diagnostic.hint]
+                  .filter(Boolean)
+                  .join("\n"),
+              },
+            ]
+          : result.content.map((part) =>
+              part.type === "text"
+                ? { ...part, text: safeBrowserText(part.text) }
+                : part,
+            ),
+      });
+      retained.push(entry);
+      continue;
+    }
 
-    const replay = replayableCall(call, live);
-    if (!replay) return;
-    calls.push(replay);
+    const metadata = input.evidence.live.get(result);
+    const tabId = evidenceTab(metadata) ?? browserTabId(call);
+    const accessible = tabId && input.lookup(tabId);
+    const failure = input.evidence.failures.get(result);
+    const next =
+      accessible &&
+      result.success &&
+      needsDestinationObservation(call.toolName, tabId, latestBatch, input)
+        ? snapshotHint(tabId)
+        : undefined;
+    const replay = replayBrowserExchange({
+      call,
+      result,
+      live,
+      tabId: accessible ? tabId : undefined,
+      failure,
+      next,
+      latest: latestBatch,
+      revoked: !!tabId && !accessible,
+    });
+    if (!replay) continue;
+    calls.push(replay.call);
+    projected.push(replay.result);
+    retained.push(entry);
   }
+  if (!retained.length) return;
 
-  const images = results.flatMap((result) =>
+  const images = projected.flatMap((result) =>
     result.content.filter((part) => part.type === "image"),
   );
   const singleLiveScreenshot =
     images.length === 1 &&
-    entries.length === 1 &&
-    entries[0].live?.purpose === "screenshot";
+    retained.length === 1 &&
+    retained[0].live?.purpose === "screenshot";
   if (images.length && !singleLiveScreenshot) return;
 
+  const assistant: AssistantMessage = {
+    role: message.role,
+    toolCalls: calls,
+    content: calls.every(({ toolName }) => !isBrowserCall(toolName))
+      ? message.content
+          .filter((part) => part.type === "text")
+          .map((part) => ({ ...part, text: safeBrowserText(part.text) }))
+      : [],
+  };
+  const retainedResults = retained.map(({ result }) => result);
+  const isHistorical = !latestBatch && retained.every(({ live }) => !live);
+  const shortened = isHistorical
+    ? projected.map((result, i) =>
+        shortenResult(result, historical.get(retainedResults[i])),
+      )
+    : projected;
+  const summary = isHistorical
+    ? retainedResults.flatMap((result) => historical.get(result) ?? [])
+    : [];
   return {
     batch,
     offset: 0,
-    messages: [
-      {
-        ...message,
-        toolCalls: calls,
-        content: calls.some(({ toolName }) => isBrowserCall(toolName))
-          ? []
-          : message.content.filter((part) => part.type === "text"),
-      },
-      ...results,
-    ],
-    results,
+    messages: [assistant, ...projected],
+    compact: shortened.some((result, i) => result !== projected[i])
+      ? [assistant, ...shortened]
+      : undefined,
+    summary: summary.length ? summary : undefined,
+    results: retainedResults,
     native: true,
     priority: Math.max(
-      ...entries.map(({ live, required }) =>
+      ...retained.map(({ live, required, result }) =>
         live
           ? evidencePriority(live, required, input.activeTab)
-          : priority.outcome,
+          : historical.has(result)
+            ? priority.historical
+            : priority.outcome,
       ),
     ),
-    snapshots: entries.flatMap(({ snapshot }) => (snapshot ? [snapshot] : [])),
+    snapshots: retained.flatMap(({ snapshot }) => (snapshot ? [snapshot] : [])),
     imageBytes: images[0] && Buffer.byteLength(images[0].imageUrl),
   };
+}
+
+function shortenResult(
+  result: ToolResultMessage,
+  facts?: AssistantMessage,
+): ToolResultMessage {
+  if (isWriteReadback(result.toolName)) return result;
+  const part = result.content[0];
+  if (part?.type !== "text") return result;
+  const fact = facts?.content[0];
+  if (
+    fact?.type === "text" &&
+    Buffer.byteLength(fact.text) < Buffer.byteLength(part.text)
+  )
+    return { ...result, content: [fact] };
+  if (Buffer.byteLength(part.text) <= 768) return result;
+  const preview = clipUtf8(part.text, 640);
+  return {
+    ...result,
+    content: [
+      {
+        type: "text",
+        text: `${preview}\n[Historical result shortened; not complete.]`,
+      },
+    ],
+  };
+}
+
+function needsDestinationObservation(
+  name: string,
+  tabId: string,
+  latest: boolean,
+  input: Input,
+) {
+  if (
+    name !== "click" &&
+    name !== "newTab" &&
+    name !== "navigate" &&
+    name !== "reload"
+  )
+    return false;
+  if (
+    input.pending?.some(
+      (item) => item.tabId === tabId && item.action === name && item.condition,
+    )
+  )
+    return latest;
+
+  return latest && !input.pending;
+}
+
+function snapshotHint(tabId: string) {
+  return `Next: take a fresh getAriaSnapshot(${JSON.stringify({ tabId })}) to verify the destination or expected change.`;
 }
 
 function appendResultCandidates(
@@ -252,7 +386,7 @@ function appendResultCandidates(
       : undefined;
 
   const data = result.content.flatMap((part) =>
-    part.type === "text" ? [part.text] : [],
+    part.type === "text" ? [safeBrowserText(part.text)] : [],
   );
 
   if (!image && !data.length) return;
@@ -325,29 +459,59 @@ function buildOutcomeCandidate(
   if (result.success && (!reportsSuccess || (tabId && !accessibleTab))) return;
 
   const failure = input.evidence.failures.get(result);
-  // Never copy result text that might contain mutation arguments or readbacks.
+  const diagnostic = result.success
+    ? undefined
+    : failureDetails(result, failure);
+  const withheld = input.withheldTools?.has(call.toolName);
+  const readback =
+    withheld || !accessibleTab ? undefined : withheldFillReadback(result);
+  const hiddenWrite = result.success && isWriteReadback(call.toolName);
   return {
     ...position,
     priority: priority.outcome,
     messages: [
-      browserData("Recent browser outcome — not verification", {
-        tabId: accessibleTab,
-        ...(input.withheldTools?.has(call.toolName)
-          ? {}
-          : { tool: call.toolName }),
-        status: failure?.kind ?? (result.success ? "Executed" : "Failed"),
-        next: failure?.hint && clipUtf8(failure.hint, 450),
-      }),
+      browserData(
+        readback
+          ? "Browser write readback — verified at the time of the write, not current field state"
+          : "Recent browser outcome — not verification",
+        {
+          tabId: accessibleTab,
+          ...(!withheld && { tool: call.toolName }),
+          status: withheld
+            ? result.success
+              ? "Executed"
+              : "Failed"
+            : (diagnostic?.status ??
+              (hiddenWrite
+                ? "Executed; native exchange withheld."
+                : "Executed")),
+          readback,
+          next:
+            (!withheld && diagnostic?.hint
+              ? clipUtf8(diagnostic.hint, 450)
+              : undefined) ??
+            (accessibleTab &&
+            input.pending?.some(
+              (item) =>
+                item.tabId === accessibleTab &&
+                item.action === call.toolName &&
+                item.condition,
+            )
+              ? snapshotHint(accessibleTab)
+              : undefined),
+        },
+      ),
     ],
+    omitIfDelivered: result,
   };
 }
 
 function appendHistoricalCandidates(
   candidates: Candidate[],
   positions: ReadonlyMap<ToolResultMessage, Position>,
-  input: Input,
+  historical: ReadonlyMap<ToolResultMessage, AssistantMessage>,
 ): void {
-  for (const { result, message } of input.evidence.project(input.lookup)) {
+  for (const [result, message] of historical) {
     const position = positions.get(result);
     if (!position) continue;
 
@@ -356,10 +520,7 @@ function appendHistoricalCandidates(
       offset: position.offset + 2,
       priority: priority.historical,
       messages: [message],
-      omitIfDelivered:
-        input.evidence.live.get(result)?.purpose === "document-text"
-          ? result
-          : undefined,
+      omitIfDelivered: result,
     });
   }
 }

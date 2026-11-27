@@ -18,8 +18,8 @@ const historicalLabel =
 
 // DOM projections already exclude private nodes and live controls. Also skip
 // obvious credentials and private URL parameters rendered as visible prose.
-const sensitive =
-  /\b(?:password|passphrase|api[-_ ]?key|access[-_ ]?token|secret)\s*[:=]|https?:\/\/[^\s]*[?@#]|\bBearer\s+[A-Za-z0-9._-]+/i;
+export const sensitiveBrowserText =
+  /\b(?:password|passphrase|api[-_ ]?key|access[-_ ]?token|secret)["']?\s*[:=]|https?:\/\/[^\s]*[?@#]|\bBearer\s+[A-Za-z0-9._-]+/i;
 
 type Fact = {
   result: ToolResultMessage;
@@ -48,9 +48,12 @@ function historicalData(
 }
 
 function hasSensitiveValues(fact: SourceFact): boolean {
-  if ("text" in fact) return sensitive.test(fact.text);
-  if ("cells" in fact) return fact.cells.some((cell) => sensitive.test(cell));
-  return [fact.term, fact.definition].some((value) => sensitive.test(value));
+  if ("text" in fact) return sensitiveBrowserText.test(fact.text);
+  if ("cells" in fact)
+    return fact.cells.some((cell) => sensitiveBrowserText.test(cell));
+  return [fact.term, fact.definition].some((value) =>
+    sensitiveBrowserText.test(value),
+  );
 }
 
 function fitExcerpt(
@@ -129,7 +132,7 @@ export class TurnEvidence {
     const sameDocument = (entry: Fact) =>
       entry.tabId === tabId && entry.documentId === documentId;
     const heading =
-      source.heading && !sensitive.test(source.heading)
+      source.heading && !sensitiveBrowserText.test(source.heading)
         ? clipUtf8(source.heading, 96)
         : undefined;
     const display = heading ?? "Unlabeled document";

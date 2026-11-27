@@ -498,6 +498,7 @@ export class BrowserService {
         value: state.value,
         matchesRequested: state.matchesRequested,
         truncated: state.truncated === true,
+        password: maskPassword || state.password === true,
       };
     });
   }

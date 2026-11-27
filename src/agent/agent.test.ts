@@ -557,6 +557,7 @@ describe("Agent", () => {
       toolCallId: "call-1",
       toolName: "missing_tool",
       success: false,
+      validationHint: "Choose a registered tool.",
       content: [
         {
           type: "text",
@@ -1287,9 +1288,13 @@ test.each([
       if (part?.type !== "text") throw new Error(`Missing tool result: ${id}`);
       return part.text;
     };
-    const currentData = (request: ChatRequest) =>
-      projectedBrowserData(request, "Current browser data").flatMap(
-        (line) => (JSON.parse(line) as { data: string[] }).data,
+    const searchData = (request: ChatRequest) =>
+      request.messages.flatMap((message) =>
+        message.role === "tool" && message.toolName === "findElements"
+          ? message.content.flatMap((part) =>
+              part.type === "text" ? [part.text] : [],
+            )
+          : [],
       );
     const search = (callId: string, text: string, snapshotId?: string) => ({
       callId,
@@ -1314,9 +1319,7 @@ test.each([
       },
       (request) => {
         expect(
-          currentData(request).some((data) =>
-            data.includes('"truncated":true'),
-          ),
+          searchData(request).some((data) => data.includes('"truncated":true')),
         ).toBe(true);
         return calls({
           callId: "links",
@@ -1351,10 +1354,8 @@ test.each([
       (request) =>
         calls(
           ...fields.map((_, index) => {
-            const matches = currentData(request).filter((data) =>
-              data.includes('"status":"MATCH"'),
-            );
-            const [header, match] = matches[index]
+            const id = index === 0 ? "refinement" : `field-${index}`;
+            const [header, match] = text(request, id)
               .split("\n")
               .map((line) => JSON.parse(line));
             expect(header).toMatchObject({
@@ -1491,9 +1492,7 @@ test("scripted vendor → invoice → policy replay retains exact facts under a 
     const { providers, requests } = await createProviderManager([
       step("getAriaSnapshot", "vendor"),
       (request) => {
-        expect(
-          projectedBrowserData(request, "Historical browser data").join("\n"),
-        ).toContain("Riley Chen");
+        expect(JSON.stringify(request.messages)).toContain("Riley Chen");
         return step("click", "open-invoice", select(request, "vendor", "link"));
       },
       step("getAriaSnapshot", "invoice"),
@@ -1508,23 +1507,17 @@ test("scripted vendor → invoice → policy replay retains exact facts under a 
         ),
       step("getAriaSnapshot", "policy-refresh"),
       (request) => {
-        const historical = projectedBrowserData(
-          request,
-          "Historical browser data",
-        ).join("\n");
-        expect(historical).toContain(
-          '"term":"Active vendor id","definition":"VEN-42"',
-        );
-        expect(historical).toContain(
-          '"term":"Current approver","definition":"Riley Chen"',
-        );
-        expect(historical).toContain(
-          '"cells":["Exception status","Purchase order mismatch"]',
-        );
-        expect(historical).toContain(
-          "Escalate a mismatch to the designated approver.",
-        );
         const serialized = JSON.stringify(request.messages);
+        for (const fact of [
+          "Active vendor id",
+          "VEN-42",
+          "Current approver",
+          "Riley Chen",
+          "Exception status",
+          "Purchase order mismatch",
+          "Escalate a mismatch to the designated approver.",
+        ])
+          expect(serialized).toContain(fact);
         for (const value of [
           ...expired,
           "hidden-secret",
@@ -1534,8 +1527,6 @@ test("scripted vendor → invoice → policy replay retains exact facts under a 
           server.url.origin,
         ])
           expect(serialized).not.toContain(value);
-        expect(serialized).not.toContain('"toolName":"click"');
-        expect(serialized).not.toContain('"toolName":"getTextContent"');
         return [
           { type: "message-complete", message: assistantMessage("Done") },
         ];
@@ -1815,8 +1806,8 @@ test("saved checkpoints survive restart without repeating verified work or retry
         ),
       );
       const firstRequest = JSON.stringify(resumed.requests[0]?.messages);
-      expect(firstRequest).not.toContain("Commit confirmed");
       if (uncertain) {
+        expect(firstRequest).not.toContain("Commit confirmed");
         expect(firstRequest).toContain('\\"outcome\\":\\"uncertain\\"');
         expect(JSON.stringify(resumed.requests[1]?.messages)).toContain(
           "VERIFY_REQUIRED",
@@ -1826,6 +1817,8 @@ test("saved checkpoints survive restart without repeating verified work or retry
         );
       } else {
         expect(firstRequest).toContain("destination-observed");
+        expect(firstRequest).toContain("Commit confirmed");
+        expect(firstRequest).toContain("not current verification");
       }
       expect(commits).toBe(startCount + 1);
 

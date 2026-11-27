@@ -20,7 +20,7 @@ export type ToolContext = {
 };
 
 export type ToolResultContent =
-  | { type: "text"; content: string }
+  | { type: "text"; content: string; fillTextField?: "plain" | "password" }
   | { type: "image"; url: string };
 
 export type ToolResult = Result<ToolResultContent[]> & {

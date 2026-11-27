@@ -14,6 +14,7 @@ type ElementProjection = {
   value?: string;
   matchesRequested?: boolean;
   selectedOptions?: { label: string; value: string }[];
+  password?: boolean;
   truncated?: boolean;
   retainable?: boolean;
   sourceFact?: SourceFact;
@@ -296,7 +297,7 @@ export function projectElement(
       value: password ? "<password hidden>" : prefix(value, 240),
       ...(!password && value.length > 240 ? { truncated: true } : {}),
       ...(expectedText !== undefined
-        ? { matchesRequested: value === expectedText }
+        ? { matchesRequested: value === expectedText, password }
         : {}),
     };
   }

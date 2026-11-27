@@ -59,7 +59,7 @@ test("a replayable mixed batch projects only the required result in tight mode",
   expect(candidates[0].results?.[0]).toBe(required);
 });
 
-test("a trailing non-tool batch expires latest-only browser data and replay", () => {
+test("a trailing non-tool batch keeps historical pairs without latest-only data", () => {
   const tabs = toolBatch({ name: "listTabs", args: {} });
   const policy = toolBatch({ name: "getNavigationPolicy", args: {} });
   const evidence = new TurnEvidence();
@@ -82,11 +82,21 @@ test("a trailing non-tool batch expires latest-only browser data and replay", ()
     projectBrowserBatches([policy], input).map(({ offset }) => offset),
   ).toEqual([0]);
   for (const batch of [tabs, policy]) {
-    expect(projectBrowserBatches([batch, trailing], input)).toEqual([]);
+    const projected = projectBrowserBatches([batch, trailing], input);
+    expect(projected).toHaveLength(1);
+    expect(projected[0].messages[1]).toMatchObject({
+      role: "tool",
+      content: [
+        {
+          type: "text",
+          text: expect.stringContaining("Historical result omitted"),
+        },
+      ],
+    });
   }
 });
 
-test("native call-ID normalization preserves original result identity for selection", () => {
+test("native projections preserve original result identity for selection", () => {
   const earlier = toolBatch({ name: "getAriaSnapshot", args: { tabId } });
   const later = toolBatch({ name: "getAriaSnapshot", args: { tabId } });
   const original = later.results[0];
@@ -108,10 +118,10 @@ test("native call-ID normalization preserves original result identity for select
   expect(native?.results?.[0]).toBe(original);
   expect(live?.results?.[0]).toBe(original);
   expect(native?.messages[0]).toMatchObject({
-    toolCalls: [{ callId: "call_projected_1_0" }],
+    toolCalls: [{ callId: "call-0" }],
   });
   expect(native?.messages[1]).toMatchObject({
-    toolCallId: "call_projected_1_0",
+    toolCallId: "call-0",
   });
   expect(original.toolCallId).toBe("call-0");
 });

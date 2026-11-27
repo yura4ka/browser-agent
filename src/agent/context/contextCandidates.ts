@@ -8,7 +8,7 @@ import {
   projectBrowserBatches,
 } from "./browserProjection";
 import type { ContextInput } from "./ContextManager";
-import { completeBatches } from "./contextGroups";
+import { type Batch, completeBatches } from "./contextGroups";
 import { browserData } from "./projectedMessages";
 
 export function projectCurrentTurn(
@@ -33,10 +33,13 @@ export function projectCurrentTurn(
     lookup,
     activeTab,
     withheldTools: input.withheldTools,
+    availableTools: input.availableTools,
     linkVisits: input.checkpoint?.linkVisits,
+    pending: input.checkpoint?.pending,
     tight,
     required,
   });
+  if (!tight) candidates.push(...conversation(current, 0));
 
   return { candidates, activeTab };
 }
@@ -46,24 +49,22 @@ export function collectPriorContext(
   activeTab: string | undefined,
   needsVerification: (tabId: string) => boolean,
 ): Candidate[] {
-  const candidates: Candidate[] = [];
   const history = input.session.turns.flatMap((turn) =>
     completeBatches(turn.messages),
   );
-
-  for (const [i, { message, results }] of history.entries()) {
-    if (results.length) continue;
-
-    const content = message.content.filter((part) => part.type === "text");
-    if (content.length) {
-      candidates.push({
-        batch: i - history.length - 1,
-        offset: 0,
-        priority: priority.history,
-        messages: [{ ...message, content }],
-      });
-    }
-  }
+  const firstBatch = -history.length - 1;
+  const candidates = [
+    ...conversation(history, firstBatch),
+    ...projectBrowserBatches(history, {
+      evidence: input.evidence,
+      lookup: input.lookup,
+      withheldTools: input.withheldTools,
+      availableTools: input.availableTools,
+      firstBatch,
+      tight: false,
+      required: () => false,
+    }),
+  ];
 
   if (input.checkpoint) {
     const { facts, pending } = input.checkpoint;
@@ -101,4 +102,22 @@ export function collectPriorContext(
   }
 
   return candidates;
+}
+
+function conversation(batches: Batch[], firstBatch: number): Candidate[] {
+  return batches.flatMap(({ message, results }, i) => {
+    if (results.length) return [];
+
+    const content = message.content.filter((part) => part.type === "text");
+    if (!content.length) return [];
+
+    return [
+      {
+        batch: firstBatch + i,
+        offset: 0,
+        priority: priority.history,
+        messages: [{ ...message, content }],
+      },
+    ];
+  });
 }
