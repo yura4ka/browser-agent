@@ -20,7 +20,7 @@ export function recoverySignal(
     result.ok && evidence?.purpose === "navigation"
       ? evidence.transition
       : undefined;
-      
+
   const sourceFacts =
     result.ok &&
     (evidence?.purpose === "document-text" || evidence?.purpose === "snapshot")

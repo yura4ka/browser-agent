@@ -1,4 +1,9 @@
-import type { CanonicalMessage, ToolResultMessage } from "@/core/messages";
+import type {
+  AssistantMessage,
+  CanonicalMessage,
+  ToolCall,
+  ToolResultMessage,
+} from "@/core/messages";
 import type { TaskCheckpoint } from "@/core/taskCheckpoint";
 import { clipUtf8 } from "@/services/browser/elementProjection";
 import {
@@ -49,201 +54,307 @@ type Input = {
   tight: boolean;
 };
 
+type Position = Pick<Candidate, "batch" | "offset">;
+
+type Entry = {
+  call: ToolCall;
+  result: ToolResultMessage;
+  live?: BrowserEvidence;
+  snapshot?: BrowserEvidence;
+  required: boolean;
+};
+
+type PreparedBatch = {
+  message: AssistantMessage;
+  results: ToolResultMessage[];
+  entries: Entry[];
+  latestBatch: boolean;
+  hasRequiredSnapshot: boolean;
+};
+
 export function projectBrowserBatches(
   batches: Batch[],
   input: Input,
 ): Candidate[] {
   const candidates: Candidate[] = [];
   const native: CanonicalMessage[][] = [];
-  const positions = new Map<
-    ToolResultMessage,
-    { batch: number; offset: number }
-  >();
-  const level = (item: BrowserEvidence, required: boolean) =>
-    required
-      ? priority.required
-      : "tabId" in item && item.tabId === input.activeTab
-        ? priority.activeTab
-        : priority.otherTab;
+  const positions = new Map<ToolResultMessage, Position>();
 
   for (const [batch, { message, results }] of batches.entries()) {
-    if (message.role !== "assistant" || !message.toolCalls?.length) continue;
+    if (message.role !== "assistant") continue;
+    const { toolCalls } = message;
+    if (!toolCalls?.length) continue;
+
     const latestBatch = batch === batches.length - 1;
-    const live = results.map((result) => {
-      const evidence = input.evidence.live.get(result);
-      return result.success &&
-        evidence &&
-        // Readbacks and tab listings are for the next decision, not reusable history.
-        (latestBatch ||
-          (evidence.purpose !== "control-state" &&
-            evidence.purpose !== "tabs")) &&
-        isLiveEvidence(evidence, input.lookup)
-        ? evidence
-        : undefined;
-    });
-    const snapshots = live.map((item, i) => {
-      const payload = results[i].content[0];
-      return item &&
-        isRecoverySnapshot(item) &&
-        payload?.type === "text" &&
-        payload.text.trim()
-        ? item
-        : undefined;
-    });
-    const required = snapshots.map((item) => !!item && input.required(item));
-    if (input.tight && !required.some(Boolean)) continue;
+    const entries = results.map((result, i) =>
+      prepareEntry(toolCalls[i], result, latestBatch, input),
+    );
+    const hasRequiredSnapshot = entries.some(({ required }) => required);
+    if (input.tight && !hasRequiredSnapshot) continue;
 
-    const calls = message.toolCalls.map((call, i) =>
-      results[i].success &&
-      !input.withheldTools?.has(call.toolName) &&
-      (latestBatch || call.toolName !== "getNavigationPolicy")
-        ? replayableCall(call, live[i])
-        : undefined,
+    const replay = buildNativeCandidate(
+      batch,
+      { message, results, entries, latestBatch, hasRequiredSnapshot },
+      input,
     );
-    const images = results.flatMap((result) =>
-      result.content.filter((part) => part.type === "image"),
-    );
-    if (
-      calls.every((call) => call !== undefined) &&
-      (!required.some(Boolean) || required.every(Boolean)) &&
-      (!images.length ||
-        (images.length === 1 &&
-          live[0]?.purpose === "screenshot" &&
-          results.length === 1))
-    ) {
-      const messages: CanonicalMessage[] = [
-        {
-          ...message,
-          toolCalls: calls,
-          content: calls.some(({ toolName }) => isBrowserCall(toolName))
-            ? []
-            : message.content.filter((part) => part.type === "text"),
-        },
-        ...results,
-      ];
-      native.push(messages);
-      candidates.push({
-        batch,
-        offset: 0,
-        messages,
-        results,
-        native: true,
-        priority: Math.max(
-          ...live.map((item, i) =>
-            item ? level(item, required[i]) : priority.outcome,
-          ),
-        ),
-        snapshots: snapshots.filter((item) => item !== undefined),
-        imageBytes: images[0] && Buffer.byteLength(images[0].imageUrl),
-      });
+    if (replay) {
+      candidates.push(replay);
+      native.push(replay.messages);
     }
 
-    for (const [i, result] of results.entries()) {
-      const offset = i * 3 + 1;
-      positions.set(result, { batch, offset });
-      if (input.tight && !required[i]) continue;
-      const item = live[i];
-      if (item) {
-        const image =
-          item.purpose === "screenshot"
-            ? result.content.find((part) => part.type === "image")
-            : undefined;
-        const data = result.content.flatMap((part) =>
-          part.type === "text" ? [part.text] : [],
-        );
-        if (!image && !data.length) continue;
-        const block = browserData(
-          "Current browser data — live at request construction",
-          { data },
-        );
-        if (image) block.content.push(image);
-        candidates.push({
-          batch,
-          offset,
-          priority: level(item, required[i]),
-          messages: [block],
-          snapshots: snapshots[i] ? [snapshots[i]] : undefined,
-          results: [result],
-          imageBytes:
-            image?.type === "image"
-              ? Buffer.byteLength(image.imageUrl)
-              : undefined,
-        });
-        if (input.tight || !isRecoverySnapshot(item) || !item.heading) continue;
-        const visits = input.linkVisits?.filter(
-          ({ tabId, sourceHeading }) =>
-            tabId === item.tabId && sourceHeading === item.heading,
-        );
-        if (visits?.length)
-          candidates.push({
-            batch,
-            offset: offset + 1,
-            priority:
-              item.tabId === input.activeTab
-                ? priority.linkVisits
-                : priority.outcome,
-            messages: [
-              browserData(
-                "Previously observed link destinations — not current refs",
-                visits.map(({ label, destinationHeading }) => ({
-                  label,
-                  destinationHeading,
-                })),
-              ),
-            ],
-            needsResult: result,
-          });
-        continue;
-      }
+    for (const [i, entry] of entries.entries()) {
+      const position = { batch, offset: i * 3 + 1 };
+      positions.set(entry.result, position);
+      if (input.tight && !entry.required) continue;
 
-      const call = message.toolCalls[i];
-      if (!isBrowserCall(call.toolName)) continue;
-      const evidence = input.evidence.live.get(result);
-      const tabId =
-        evidence && "tabId" in evidence ? evidence.tabId : browserTabId(call);
-      const accessibleTab = tabId && input.lookup(tabId) ? tabId : undefined;
-      if (
-        result.success &&
-        ((!isBrowserMutation(call.toolName) && call.toolName !== "newTab") ||
-          (tabId && !accessibleTab))
-      )
-        continue;
-      const failure = input.evidence.failures.get(result);
-      // Never copy result text that might contain mutation arguments or readbacks.
-      candidates.push({
-        batch,
-        offset,
-        priority: priority.outcome,
-        messages: [
-          browserData("Recent browser outcome — not verification", {
-            tabId: accessibleTab,
-            ...(input.withheldTools?.has(call.toolName)
-              ? {}
-              : { tool: call.toolName }),
-            status: failure?.kind ?? (result.success ? "Executed" : "Failed"),
-            next: failure?.hint && clipUtf8(failure.hint, 450),
-          }),
-        ],
-      });
+      appendResultCandidates(candidates, entry, position, input);
     }
   }
 
-  if (!input.tight) {
-    for (const { result, message } of input.evidence.project(input.lookup)) {
-      const position = positions.get(result);
-      if (!position) continue;
-      candidates.push({
-        ...position,
-        offset: position.offset + 2,
-        priority: priority.historical,
-        messages: [message],
-        omitIfDelivered:
-          input.evidence.live.get(result)?.purpose === "document-text"
-            ? result
-            : undefined,
-      });
-    }
-  }
+  if (!input.tight) appendHistoricalCandidates(candidates, positions, input);
+
   uniqueCallIds(native);
   return candidates;
+}
+
+function currentEvidence(
+  result: ToolResultMessage,
+  latestBatch: boolean,
+  input: Input,
+): BrowserEvidence | undefined {
+  const evidence = input.evidence.live.get(result);
+  if (!result.success || !evidence) return;
+
+  // Readbacks and tab listings are for the next decision, not reusable history.
+  const latestOnly =
+    evidence.purpose === "control-state" || evidence.purpose === "tabs";
+  if (latestOnly && !latestBatch) return;
+  if (isLiveEvidence(evidence, input.lookup)) return evidence;
+}
+
+function prepareEntry(
+  call: ToolCall,
+  result: ToolResultMessage,
+  latestBatch: boolean,
+  input: Input,
+): Entry {
+  const live = currentEvidence(result, latestBatch, input);
+  const payload = result.content[0];
+  const snapshot =
+    live &&
+    isRecoverySnapshot(live) &&
+    payload?.type === "text" &&
+    payload.text.trim()
+      ? live
+      : undefined;
+  return {
+    call,
+    result,
+    live,
+    snapshot,
+    required: !!snapshot && input.required(snapshot),
+  };
+}
+
+function evidencePriority(
+  item: BrowserEvidence,
+  required: boolean,
+  activeTab: Input["activeTab"],
+): number {
+  if (required) return priority.required;
+  if ("tabId" in item && item.tabId === activeTab) return priority.activeTab;
+  return priority.otherTab;
+}
+
+function buildNativeCandidate(
+  batch: number,
+  {
+    message,
+    results,
+    entries,
+    latestBatch,
+    hasRequiredSnapshot,
+  }: PreparedBatch,
+  input: Input,
+): Candidate | undefined {
+  const allResultsRequired = entries.every(({ required }) => required);
+  if (hasRequiredSnapshot && !allResultsRequired) return;
+
+  const calls: ToolCall[] = [];
+  for (const { call, result, live } of entries) {
+    const expiredPolicy =
+      !latestBatch && call.toolName === "getNavigationPolicy";
+    if (
+      !result.success ||
+      input.withheldTools?.has(call.toolName) ||
+      expiredPolicy
+    )
+      return;
+
+    const replay = replayableCall(call, live);
+    if (!replay) return;
+    calls.push(replay);
+  }
+
+  const images = results.flatMap((result) =>
+    result.content.filter((part) => part.type === "image"),
+  );
+  const singleLiveScreenshot =
+    images.length === 1 &&
+    entries.length === 1 &&
+    entries[0].live?.purpose === "screenshot";
+  if (images.length && !singleLiveScreenshot) return;
+
+  return {
+    batch,
+    offset: 0,
+    messages: [
+      {
+        ...message,
+        toolCalls: calls,
+        content: calls.some(({ toolName }) => isBrowserCall(toolName))
+          ? []
+          : message.content.filter((part) => part.type === "text"),
+      },
+      ...results,
+    ],
+    results,
+    native: true,
+    priority: Math.max(
+      ...entries.map(({ live, required }) =>
+        live
+          ? evidencePriority(live, required, input.activeTab)
+          : priority.outcome,
+      ),
+    ),
+    snapshots: entries.flatMap(({ snapshot }) => (snapshot ? [snapshot] : [])),
+    imageBytes: images[0] && Buffer.byteLength(images[0].imageUrl),
+  };
+}
+
+function appendResultCandidates(
+  candidates: Candidate[],
+  entry: Entry,
+  position: Position,
+  input: Input,
+): void {
+  const { live, result, snapshot, required } = entry;
+  if (!live) {
+    const outcome = buildOutcomeCandidate(entry, position, input);
+    if (outcome) candidates.push(outcome);
+    return;
+  }
+
+  const image =
+    live.purpose === "screenshot"
+      ? result.content.find((part) => part.type === "image")
+      : undefined;
+  const data = result.content.flatMap((part) =>
+    part.type === "text" ? [part.text] : [],
+  );
+  if (!image && !data.length) return;
+
+  const block = browserData(
+    "Current browser data — live at request construction",
+    { data },
+  );
+  if (image) block.content.push(image);
+  candidates.push({
+    ...position,
+    priority: evidencePriority(live, required, input.activeTab),
+    messages: [block],
+    snapshots: snapshot ? [snapshot] : undefined,
+    results: [result],
+    imageBytes: image && Buffer.byteLength(image.imageUrl),
+  });
+
+  const linkVisits = buildLinkVisitsCandidate(live, result, position, input);
+  if (linkVisits) candidates.push(linkVisits);
+}
+
+function buildLinkVisitsCandidate(
+  live: BrowserEvidence,
+  result: ToolResultMessage,
+  position: Position,
+  input: Input,
+): Candidate | undefined {
+  if (input.tight || !isRecoverySnapshot(live) || !live.heading) return;
+
+  const visits = input.linkVisits?.filter(
+    ({ tabId, sourceHeading }) =>
+      tabId === live.tabId && sourceHeading === live.heading,
+  );
+  if (!visits?.length) return;
+
+  return {
+    ...position,
+    offset: position.offset + 1,
+    priority:
+      live.tabId === input.activeTab ? priority.linkVisits : priority.outcome,
+    messages: [
+      browserData(
+        "Previously observed link destinations — not current refs",
+        visits.map(({ label, destinationHeading }) => ({
+          label,
+          destinationHeading,
+        })),
+      ),
+    ],
+    needsResult: result,
+  };
+}
+
+function buildOutcomeCandidate(
+  { call, result }: Entry,
+  position: Position,
+  input: Input,
+): Candidate | undefined {
+  if (!isBrowserCall(call.toolName)) return;
+
+  const evidence = input.evidence.live.get(result);
+  const tabId =
+    evidence && "tabId" in evidence ? evidence.tabId : browserTabId(call);
+  const accessibleTab = tabId && input.lookup(tabId) ? tabId : undefined;
+  const reportsSuccess =
+    isBrowserMutation(call.toolName) || call.toolName === "newTab";
+  if (result.success && (!reportsSuccess || (tabId && !accessibleTab))) return;
+
+  const failure = input.evidence.failures.get(result);
+  // Never copy result text that might contain mutation arguments or readbacks.
+  return {
+    ...position,
+    priority: priority.outcome,
+    messages: [
+      browserData("Recent browser outcome — not verification", {
+        tabId: accessibleTab,
+        ...(input.withheldTools?.has(call.toolName)
+          ? {}
+          : { tool: call.toolName }),
+        status: failure?.kind ?? (result.success ? "Executed" : "Failed"),
+        next: failure?.hint && clipUtf8(failure.hint, 450),
+      }),
+    ],
+  };
+}
+
+function appendHistoricalCandidates(
+  candidates: Candidate[],
+  positions: ReadonlyMap<ToolResultMessage, Position>,
+  input: Input,
+): void {
+  for (const { result, message } of input.evidence.project(input.lookup)) {
+    const position = positions.get(result);
+    if (!position) continue;
+
+    candidates.push({
+      ...position,
+      offset: position.offset + 2,
+      priority: priority.historical,
+      messages: [message],
+      omitIfDelivered:
+        input.evidence.live.get(result)?.purpose === "document-text"
+          ? result
+          : undefined,
+    });
+  }
 }
